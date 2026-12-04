@@ -12,6 +12,7 @@ import type {
   JenkinsJob,
   JenkinsJobDetail,
   JenkinsJobStatus,
+  JenkinsParameterChoices,
   JenkinsParameterDef,
   JenkinsQueueItem,
   JenkinsStage
@@ -673,17 +674,24 @@ async function fetchStages(
   }
 }
 
+const DEFAULT_GIT_PARAMETER_CLASS = 'net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition'
+
 /**
- * Asks the Git Parameter plugin for the branches/tags it would offer in the Jenkins UI. Newer
- * plugin versions only answer POST (with a crumb), older ones GET.
+ * Asks the Git Parameter plugin for the branches/tags it would offer in the Jenkins UI (the same
+ * `fillValueItems` URL its select uses). Newer plugin versions only answer POST (with a crumb),
+ * older ones GET.
  */
 async function fetchGitParameterChoices(
   config: JenkinsConfig,
   path: string,
   name: string,
+  className: string | undefined,
   signal?: AbortSignal
 ): Promise<string[]> {
-  const endpoint = `${path}/descriptorByName/net.uri.gitparameter.GitParameterDefinition/fillValueItems?param=${encodeURIComponent(name)}`
+  // The class comes from the job's API; only allow a plain Java class name in the URL path.
+  const descriptor =
+    className && /^[\w.$]+$/.test(className) ? className : DEFAULT_GIT_PARAMETER_CLASS
+  const endpoint = `${path}/descriptorByName/${descriptor}/fillValueItems?param=${encodeURIComponent(name)}`
   let res = await jenkinsFetch(config, endpoint, { signal })
   if (res.status === 403 || res.status === 405) {
     const crumb = await fetchCrumb(config, signal)
@@ -698,6 +706,75 @@ async function fetchGitParameterChoices(
     // The plugin reports problems as entries starting with "!" (e.g. "!No Git repository configured").
     .filter((v) => v && !v.startsWith('!'))
   return Array.from(new Set(values))
+}
+
+export function isActiveChoicesParameter(className: string | undefined): boolean {
+  return Boolean(className && /^org\.biouno\.unochoice\./.test(className))
+}
+
+function decodeHtml(text: string): string {
+  return text
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code)))
+    .replace(/&amp;/g, '&')
+}
+
+function parseAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  for (const m of tag.matchAll(/([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g)) {
+    const key = (m[1] ?? '').toLowerCase()
+    if (!key || key === 'input' || key === 'option' || key === 'select') continue
+    attrs[key] = decodeHtml(m[2] ?? m[3] ?? '')
+  }
+  return attrs
+}
+
+/**
+ * Reads the choices of one parameter from Jenkins' "Build with Parameters" form. Active Choices
+ * runs its Groovy script while rendering that page, and its REST API does not expose the result.
+ * Each parameter block starts with `<input name="name" value="PARAM">`; its choices are the
+ * following check boxes, radio buttons or select options up to the next parameter.
+ */
+export function parseBuildFormChoices(html: string, name: string): JenkinsParameterChoices {
+  const inputs = Array.from(html.matchAll(/<input\b[^>]*>/gi))
+  const start = inputs.find((m) => {
+    const attrs = parseAttributes(m[0])
+    return attrs.name === 'name' && attrs.value === name
+  })
+  if (!start || start.index === undefined) {
+    return { choices: [], error: `Parameter ${name} not found on the build page` }
+  }
+  const from = start.index + start[0].length
+  const next = inputs.find((m) => {
+    if (m.index === undefined || m.index < from) return false
+    return parseAttributes(m[0]).name === 'name'
+  })
+  const section = html.slice(from, next?.index ?? html.length)
+
+  const choices: string[] = []
+  const selected: string[] = []
+  let multiple = /<select\b[^>]*\bmultiple\b/i.test(section)
+  for (const m of section.matchAll(/<input\b[^>]*>/gi)) {
+    const attrs = parseAttributes(m[0])
+    const type = (attrs.type ?? '').toLowerCase()
+    if (attrs.name !== 'value' || (type !== 'checkbox' && type !== 'radio')) continue
+    if (type === 'checkbox') multiple = true
+    const value = attrs.value ?? ''
+    if (!value || choices.includes(value)) continue
+    choices.push(value)
+    if ('checked' in attrs && attrs.checked !== 'false') selected.push(value)
+  }
+  for (const m of section.matchAll(/<option\b([^>]*)>/gi)) {
+    const attrs = parseAttributes(m[0])
+    const value = attrs.value ?? ''
+    if (!value || choices.includes(value)) continue
+    choices.push(value)
+    if ('selected' in attrs && attrs.selected !== 'false') selected.push(value)
+  }
+  return { choices, ...(selected.length > 0 ? { selected } : {}), ...(multiple ? { multiple } : {}) }
 }
 
 function computeCounts(jobs: JenkinsJob[], queue: JenkinsQueueItem[]) {
@@ -1292,7 +1369,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             name: p.name,
             type: String(p.type ?? 'StringParameterDefinition'),
             ...(className ? { className } : {}),
-            ...(isGitParameter(className, p.type) ? { choiceSource: 'git' as const } : {}),
+            ...(isGitParameter(className, p.type)
+              ? { choiceSource: 'git' as const }
+              : isActiveChoicesParameter(className)
+                ? { choiceSource: 'activeChoices' as const }
+                : {}),
             ...(recentValues.length > 0 ? { recentValues } : {}),
             ...(typeof defVal === 'string' || typeof defVal === 'boolean'
               ? { defaultValue: defVal }
@@ -1325,14 +1406,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  orca.panels.handle('jenkins.parameterChoices', async ({ fullName, name }, { signal }) => {
+  orca.panels.handle('jenkins.parameterChoices', async ({ fullName, name, className, source }, { signal }) => {
     const config = await readConfig(orca)
     const path = jobApiPath(fullName)
     if (!isConfigured(config) || !path) {
       return cleanJson({ choices: [], error: 'Jenkins is not configured.' })
     }
     try {
-      const choices = await fetchGitParameterChoices(config, path, name, signal)
+      if (source === 'activeChoices') {
+        // GET on /build of a parameterized job only renders the form; it never starts a build.
+        const res = await jenkinsFetch(config, `${path}/build?delay=0sec`, {
+          signal,
+          headers: { Accept: 'text/html' }
+        })
+        if (!res.ok) throw new Error(`Jenkins answered ${res.status} for the build form`)
+        return cleanJson(parseBuildFormChoices(await res.text(), name))
+      }
+      const choices = await fetchGitParameterChoices(config, path, name, className, signal)
       return cleanJson({ choices })
     } catch (err) {
       orca.log(`Jenkins parameterChoices failed for ${fullName}/${name}: ${errorMessage(err)}`)

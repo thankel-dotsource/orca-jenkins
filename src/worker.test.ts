@@ -359,3 +359,32 @@ test('normalizes build details with git revisions, tests, changes and stages', (
   assert.equal(detail.stages?.length, 1)
   assert.equal(detail.builtOn, 'agent-1')
 })
+
+test('reads Active Choices check boxes and select options from the build form', () => {
+  const html =
+    '<input name="name" type="hidden" value="BRANCH"><select name="value"><option value="">Retrieving...</option></select>' +
+    '<input name="name" type="hidden" value="MANDANTEN"><div class="dynamic_checkbox">' +
+    '<input name="value" alt="ci-de" checked="true" type="checkbox" value="ci-de">' +
+    '<input name="value" type="checkbox" value="ci-at">' +
+    '<input name="value" type="checkbox" value="ci-ch"></div>' +
+    '<input name="name" type="hidden" value="JAVA_HOME"><select name="value">' +
+    '<option value="/usr/lib/jvm/a/" selected="true">a</option><option value="/usr/lib/jvm/b/">b</option></select>'
+
+  const mandanten = main.parseBuildFormChoices(html, 'MANDANTEN')
+  assert.deepEqual(mandanten.choices, ['ci-de', 'ci-at', 'ci-ch'])
+  assert.deepEqual(mandanten.selected, ['ci-de'])
+  assert.equal(mandanten.multiple, true)
+
+  const javaHome = main.parseBuildFormChoices(html, 'JAVA_HOME')
+  assert.deepEqual(javaHome.choices, ['/usr/lib/jvm/a/', '/usr/lib/jvm/b/'])
+  assert.deepEqual(javaHome.selected, ['/usr/lib/jvm/a/'])
+  assert.equal(javaHome.multiple, undefined)
+
+  assert.deepEqual(main.parseBuildFormChoices(html, 'BRANCH').choices, [])
+  assert.ok(main.parseBuildFormChoices(html, 'MISSING').error)
+  assert.equal(main.isActiveChoicesParameter('org.biouno.unochoice.ChoiceParameter'), true)
+  assert.equal(
+    main.isGitParameter('net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition', 'GitParameterDefinition'),
+    true
+  )
+})

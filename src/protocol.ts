@@ -14,11 +14,23 @@ export type JenkinsParameterDef = {
   choices?: string[]
   /** Jenkins class of the definition, e.g. `net.uri.gitparameter.GitParameterDefinition`. */
   className?: string
-  /** Set when the choices are computed by Jenkins on demand (`jenkins.parameterChoices`). */
-  choiceSource?: 'git'
+  /**
+   * Set when the choices are computed by Jenkins on demand (`jenkins.parameterChoices`):
+   * `git` asks the Git Parameter plugin, `activeChoices` reads the rendered build form.
+   */
+  choiceSource?: 'git' | 'activeChoices'
   /** Distinct values used in recent builds, newest first. */
   recentValues?: string[]
   description?: string
+}
+
+export type JenkinsParameterChoices = {
+  choices: string[]
+  /** Values Jenkins preselects (e.g. Active Choices `:selected`). */
+  selected?: string[]
+  /** Check boxes or a multi-select: the value is the selection joined with commas. */
+  multiple?: boolean
+  error?: string
 }
 
 export type JenkinsBuildSummary = {
@@ -209,8 +221,8 @@ declare module 'orca' {
       output: JenkinsJobDetail
     }
     'jenkins.parameterChoices': {
-      input: { fullName: string; name: string }
-      output: { choices: string[]; error?: string }
+      input: { fullName: string; name: string; className?: string; source: 'git' | 'activeChoices' }
+      output: JenkinsParameterChoices
     }
     'jenkins.buildDetail': {
       input: { fullName: string; buildNumber: number }

@@ -5,9 +5,11 @@ import {
   Button,
   Callout,
   Card,
+  Checkbox,
   CodeView,
   Collapsible,
   EmptyState,
+  Field,
   Heading,
   IconButton,
   Image,
@@ -81,7 +83,12 @@ const selectedBuildAtom = atom<number | null>(null)
 const buildDetailAtom = atom<JenkinsBuildDetail | null>(null)
 const buildDetailLoadingAtom = atom<boolean>(false)
 
-type ParamChoicesState = { loading: boolean; choices: string[]; error?: string }
+type ParamChoicesState = {
+  loading: boolean
+  choices: string[]
+  multiple?: boolean
+  error?: string
+}
 
 const showParamsFormAtom = atom<boolean>(false)
 const paramValuesAtom = atom<Record<string, string | boolean>>({})
@@ -352,7 +359,7 @@ async function openBuildDetail(job: JenkinsJob, buildNumber: number): Promise<vo
 }
 
 async function loadParamChoices(fullName: string, params: JenkinsParameterDef[]): Promise<void> {
-  const dynamic = params.filter((p) => p.choiceSource === 'git')
+  const dynamic = params.filter((p) => p.choiceSource)
   if (dynamic.length === 0) return
   const loading: Record<string, ParamChoicesState> = { ...read(paramChoicesAtom) }
   for (const p of dynamic) loading[p.name] = { loading: true, choices: [] }
@@ -361,18 +368,33 @@ async function loadParamChoices(fullName: string, params: JenkinsParameterDef[])
   await Promise.all(
     dynamic.map(async (p) => {
       let next: ParamChoicesState
+      let preselected: string[] = []
       try {
-        const res = await plugin.request('jenkins.parameterChoices', { fullName, name: p.name })
-        next = { loading: false, choices: res.choices, ...(res.error ? { error: res.error } : {}) }
+        const res = await plugin.request('jenkins.parameterChoices', {
+          fullName,
+          name: p.name,
+          source: p.choiceSource ?? 'git',
+          ...(p.className ? { className: p.className } : {})
+        })
+        next = {
+          loading: false,
+          choices: res.choices,
+          ...(res.multiple ? { multiple: true } : {}),
+          ...(res.error ? { error: res.error } : {})
+        }
+        preselected = res.selected ?? []
       } catch (err) {
         next = { loading: false, choices: [], error: err instanceof Error ? err.message : String(err) }
       }
       if (isAborted()) return
       set(paramChoicesAtom, { ...read(paramChoicesAtom), [p.name]: next })
-      // Preselect the first branch when the field is still empty.
+      // Fill an empty field with what Jenkins preselects, or the first choice of a single select.
       const values = read(paramValuesAtom)
       if (next.choices.length > 0 && !String(values[p.name] ?? '').trim()) {
-        set(paramValuesAtom, { ...values, [p.name]: next.choices[0] ?? '' })
+        const initial = next.multiple
+          ? preselected.join(',')
+          : (preselected[0] ?? next.choices[0] ?? '')
+        set(paramValuesAtom, { ...values, [p.name]: initial })
       }
     })
   )
@@ -381,7 +403,7 @@ async function loadParamChoices(fullName: string, params: JenkinsParameterDef[])
 function showParamsForm(fullName: string, params: JenkinsParameterDef[]): void {
   set(showParamsFormAtom, true)
   const choices = read(paramChoicesAtom)
-  const missing = params.filter((p) => p.choiceSource === 'git' && !choices[p.name])
+  const missing = params.filter((p) => p.choiceSource && !choices[p.name])
   if (missing.length > 0) void loadParamChoices(fullName, missing)
 }
 
@@ -833,8 +855,9 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
   const choices = staticChoices ?? dynamicChoices
   const currentText = String(current ?? '')
   // Keep a value Jenkins no longer lists (e.g. a rebuild of a deleted branch) selectable.
+  const keepCurrent = currentText && !dynamic?.multiple && !(choices ?? []).includes(currentText)
   const choiceOptions = choices
-    ? [...(currentText && !choices.includes(currentText) ? [currentText] : []), ...choices].map(
+    ? [...(keepCurrent ? [currentText] : []), ...choices].map(
         (c) => ({ label: c, value: c })
       )
     : []
@@ -859,6 +882,28 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
           </Text>
           <Spinner label={`Loading choices for ${param.name}`} labelHidden />
         </Row>
+      ) : dynamicChoices && dynamic?.multiple ? (
+        <Field label={param.name} description="Multiple values are passed comma-separated.">
+          <Stack gap="xs">
+            {choiceOptions.map((o) => {
+              const picked = currentText.split(',').map((v) => v.trim()).filter(Boolean)
+              return (
+                <Checkbox
+                  key={o.value}
+                  label={o.label}
+                  checked={picked.includes(o.value)}
+                  onChange={(checked) => {
+                    const rest = picked.filter((v) => v !== o.value)
+                    const next = checked ? [...rest, o.value] : rest
+                    // Keep Jenkins' order so the value reads like one submitted from Jenkins.
+                    const ordered = choiceOptions.map((c) => c.value).filter((v) => next.includes(v))
+                    updateValue(ordered.join(','))
+                  }}
+                />
+              )
+            })}
+          </Stack>
+        </Field>
       ) : choices ? (
         <Select
           label={param.name}
