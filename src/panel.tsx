@@ -54,7 +54,7 @@ type FeedbackState = {
   message: string
 } | null
 
-type MainTab = 'builds' | 'queue' | 'jobs'
+type MainTab = 'dashboard' | 'builds' | 'queue' | 'jobs'
 type StatusFilter = 'all' | 'building' | 'failed' | 'success' | 'favorites'
 
 const dashboardAtom = atom<JenkinsDashboardData | null>(null)
@@ -74,6 +74,7 @@ const configTokenAtom = atom<string>('')
 const configPollAtom = atom<string>('30')
 const configViewAtom = atom<string>('')
 const configListParamsAtom = atom<string>('')
+const configDashboardParamsAtom = atom<string>('')
 
 const selectedJobAtom = atom<JenkinsJob | null>(null)
 const jobDetailAtom = atom<JenkinsJobDetail | null>(null)
@@ -115,13 +116,51 @@ function isAborted(): boolean {
   return Boolean(activeSignal?.aborted)
 }
 
-function statusTone(status: JenkinsJobStatus | string | null | undefined): Tone {
-  const s = String(status ?? '').toLowerCase()
-  if (s === 'building') return 'accent'
-  if (s === 'success') return 'success'
-  if (s === 'failed' || s === 'failure') return 'danger'
-  if (s === 'unstable') return 'warning'
-  return 'neutral'
+/**
+ * Colour of the filled status pill: green success, red failure, orange for states someone has to
+ * look at (unstable, disabled), blue while building, grey when aborted. Not built / pending stay
+ * an outline because there is no result yet.
+ */
+function pillTone(status: string): { tone: Tone; filled: boolean } {
+  const s = status.toLowerCase()
+  if (s === 'building') return { tone: 'accent', filled: true }
+  if (s === 'success') return { tone: 'success', filled: true }
+  if (s === 'failed' || s === 'failure') return { tone: 'danger', filled: true }
+  if (s === 'unstable' || s === 'disabled') return { tone: 'warning', filled: true }
+  if (s === 'aborted') return { tone: 'neutral', filled: true }
+  return { tone: 'neutral', filled: false }
+}
+
+/** Status of a build or job as a filled pill (a solid button: Badge has no filled style). */
+function StatusPill({
+  status,
+  label,
+  tooltip,
+  onPress
+}: {
+  status: JenkinsJobStatus | string | null | undefined
+  label?: string
+  tooltip?: string
+  onPress?: () => unknown
+}) {
+  const key = String(status ?? '')
+  const { tone, filled } = pillTone(key)
+  return (
+    <Button
+      size="xs"
+      variant={filled ? 'solid' : 'outline'}
+      tone={tone}
+      {...(tooltip ? { tooltip } : {})}
+      {...(onPress ? { onPress } : {})}
+    >
+      {label ?? statusLabel(key)}
+    </Button>
+  )
+}
+
+/** A build's state for `StatusPill`: building, or its Jenkins result. */
+function buildStatus(b: { building: boolean; result: string | null }): string {
+  return b.building ? 'building' : (b.result ?? 'not_built')
 }
 
 function statusLabel(status: JenkinsJobStatus | string | null | undefined): string {
@@ -176,6 +215,7 @@ function populateSettingsForm(data: JenkinsDashboardData | null): void {
   set(configPollAtom, String(cfg?.pollIntervalSec ?? 30))
   set(configViewAtom, cfg?.viewName ?? '')
   set(configListParamsAtom, (cfg?.listParameters ?? []).join(', '))
+  set(configDashboardParamsAtom, (cfg?.dashboardParameters ?? []).join(', '))
 }
 
 /** Non-empty parameters, limited to the configured names in their order (all when none are set). */
@@ -574,6 +614,7 @@ async function handleSaveConfig(): Promise<void> {
   const pollIntervalSec = parseInt(read(configPollAtom).trim(), 10) || 30
   const viewName = read(configViewAtom).trim()
   const listParameters = read(configListParamsAtom).trim()
+  const dashboardParameters = read(configDashboardParamsAtom).trim()
 
   set(busyActionAtom, 'saveConfig')
   try {
@@ -583,7 +624,8 @@ async function handleSaveConfig(): Promise<void> {
       ...(apiToken ? { apiToken } : {}),
       pollIntervalSec,
       viewName,
-      listParameters
+      listParameters,
+      dashboardParameters
     })
     if (isAborted()) return
     if (!res.ok) {
@@ -743,6 +785,7 @@ function SettingsView({ data }: { data: JenkinsDashboardData | null }) {
   const pollSec = read(configPollAtom)
   const viewName = read(configViewAtom)
   const listParams = read(configListParamsAtom)
+  const dashboardParams = read(configDashboardParamsAtom)
   const busy = read(busyActionAtom)
   const hasExistingToken = Boolean(data?.config?.hasToken)
 
@@ -813,6 +856,19 @@ function SettingsView({ data }: { data: JenkinsDashboardData | null }) {
           <Text size="xs" muted>
             Comma-separated parameter names, shown in this order. Build details always show all
             parameters.
+          </Text>
+        </Stack>
+
+        <Stack gap="xs">
+          <Input
+            label="Parameters shown on the dashboard (optional)"
+            placeholder="e.g. BRANCH, MANDANTEN – empty shows branch/Mandant parameters"
+            value={dashboardParams}
+            onChange={(v) => set(configDashboardParamsAtom, v)}
+          />
+          <Text size="xs" muted>
+            Shown for each favorite on the dashboard. Empty shows every parameter whose name
+            contains BRANCH or MANDANT.
           </Text>
         </Stack>
 
@@ -999,9 +1055,10 @@ function ConsoleLogView({
           {selectedBuild === null ? '← Back to Job' : '← Back to Build'}
         </Button>
         <Row gap="xs" align="center">
-          <Badge tone={statusTone(log.building ? 'building' : log.result)}>
-            {log.building ? 'Building' : log.result ?? 'Done'}
-          </Badge>
+          <StatusPill
+            status={buildStatus(log)}
+            {...(!log.building && !log.result ? { label: 'Done' } : {})}
+          />
           {log.building && (
             <Button
               size="xs"
@@ -1173,9 +1230,7 @@ function BuildDetailView({ job, buildNumber }: { job: JenkinsJob; buildNumber: n
               )}
             </Stack>
             {b && (
-              <Badge tone={statusTone(b.building ? 'building' : b.result)}>
-                {b.building ? 'Building' : b.result ?? 'Pending'}
-              </Badge>
+              <StatusPill status={buildStatus(b)} />
             )}
           </Row>
 
@@ -1425,7 +1480,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                 </Text>
               )}
             </Stack>
-            <Badge tone={statusTone(activeJob.status)}>{statusLabel(activeJob.status)}</Badge>
+            <StatusPill status={activeJob.status} />
           </Row>
 
           {activeJob.buildable && (
@@ -1513,9 +1568,11 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                     >
                       {`#${b.number}`}
                     </Button>
-                    <Badge tone={statusTone(b.building ? 'building' : b.result)}>
-                      {b.building ? 'Building' : b.result ?? 'Pending'}
-                    </Badge>
+                    <StatusPill
+                      status={buildStatus(b)}
+                      tooltip="Show build details"
+                      onPress={() => void openBuildDetail(activeJob, b.number)}
+                    />
                     {b.version && <Badge tone="neutral">{b.version}</Badge>}
                   </Row>
                   <Row gap="xs" align="center">
@@ -1592,7 +1649,11 @@ function JobCard({ job }: { job: JenkinsJob }) {
           </Row>
           <Row gap="xs" align="center">
             {job.inQueue && <Badge tone="warning">Queued</Badge>}
-            <Badge tone={statusTone(job.status)}>{statusLabel(job.status)}</Badge>
+            <StatusPill
+              status={job.status}
+              tooltip="Open job"
+              onPress={() => void openJobDetail(job)}
+            />
           </Row>
         </Row>
 
@@ -1959,6 +2020,9 @@ export default function Panel() {
             value={mainTab}
             onChange={(v) => set(mainTabAtom, v as MainTab)}
           >
+            <Tab value="dashboard" label={`★ Dashboard (${jobs.filter((j) => j.isFavorite).length})`}>
+              {mainTab === 'dashboard' ? <FavoritesDashboard jobs={jobs} /> : null}
+            </Tab>
             <Tab value="builds" label={`Builds (${activeBuilds.length})`}>
               {mainTab === 'builds' ? (
                 <BuildsHistoryView activeBuilds={activeBuilds} jobs={jobs} />
@@ -2056,6 +2120,146 @@ export default function Panel() {
   )
 }
 
+/** Configured dashboard parameters, or every branch- or Mandant-like one when none are set. */
+function dashboardParameters(params: Record<string, string> | undefined): Array<{ name: string; value: string }> {
+  const configured = read(dashboardAtom)?.config?.dashboardParameters ?? []
+  if (configured.length > 0) return selectParameters(params, configured)
+  return selectParameters(params, undefined).filter((e) => /branch|mandant/i.test(e.name))
+}
+
+/** Opens the job with "Build with Parameters" already expanded (or the job when it has none). */
+async function openBuildForm(job: JenkinsJob): Promise<void> {
+  await openJobDetail(job)
+  const detail = read(jobDetailAtom)
+  if (!isAborted() && detail && detail.parameters.length > 0) {
+    showParamsForm(detail.job.fullName, detail.parameters)
+  }
+}
+
+function FavoriteCard({ job }: { job: JenkinsJob }) {
+  const last = job.lastBuild ?? null
+  // What runs right now: the last successful build. Undefined means "not loaded", null "never".
+  const deployed =
+    job.lastSuccessfulBuild ?? (last && !last.building && last.result === 'SUCCESS' ? last : null)
+  const deployedParams = dashboardParameters(deployed?.parameters)
+  const newer = last && (!deployed || last.number !== deployed.number) ? last : null
+  const newerParams = newer ? dashboardParameters(newer.parameters) : []
+
+  return (
+    <Box border={true} background="card" radius="md" padding="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Button size="xs" variant="ghost" tooltip={job.fullName} onPress={() => void openJobDetail(job)}>
+            {compactText(job.name, 32)}
+          </Button>
+          <StatusPill
+            status={job.status}
+            {...(last ? { tooltip: 'Show build details', onPress: () => void openBuildDetail(job, last.number) } : {})}
+          />
+        </Row>
+        {job.folder && (
+          <Text size="xs" muted>
+            {job.folder}
+          </Text>
+        )}
+
+        {deployed ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              {`Deployed · #${deployed.number} · ${formatRelativeTime(deployed.timestamp)}`}
+            </Text>
+            {deployedParams.length > 0 ? (
+              <KeyValue
+                label={`Deployed parameters of ${job.name}`}
+                items={deployedParams.map((e) => ({ label: e.name, value: e.value, code: true }))}
+              />
+            ) : (
+              <Text size="xs" muted>
+                No branch or Mandant parameter.
+              </Text>
+            )}
+          </Stack>
+        ) : (
+          <Text size="xs" muted>
+            {job.lastSuccessfulBuild === null ? 'Never built successfully.' : 'No successful build loaded yet.'}
+          </Text>
+        )}
+
+        {newer && (
+          <Stack gap="xs">
+            <Row gap="xs" align="center" wrap>
+              <StatusPill
+                status={buildStatus(newer)}
+                label={`#${newer.number} ${statusLabel(buildStatus(newer))}`}
+                tooltip="Show build details"
+                onPress={() => void openBuildDetail(job, newer.number)}
+              />
+              <Text size="xs" muted>
+                {`latest · ${formatRelativeTime(newer.timestamp)}`}
+              </Text>
+            </Row>
+            {newerParams.length > 0 && (
+              <Text size="xs" muted>
+                {newerParams.map((e) => `${e.name}: ${e.value}`).join(' · ')}
+              </Text>
+            )}
+            {newer.building && newer.estimatedDuration && newer.estimatedDuration > 0 && (
+              <Progress label={`${job.name} #${newer.number} progress`} value={buildProgressPercent(newer)} />
+            )}
+          </Stack>
+        )}
+
+        <Row justify="end" gap="xs" align="center">
+          {last && <OpenInJenkinsButton url={buildUrl(job, last)} />}
+          {last && (
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => {
+                set(selectedJobAtom, job)
+                set(selectedBuildAtom, null)
+                void openConsoleLog(job.fullName, last.number)
+              }}
+            >
+              Console
+            </Button>
+          )}
+          {job.buildable && (
+            <Button size="xs" variant="outline" tone="accent" icon="play" onPress={() => void openBuildForm(job)}>
+              Build…
+            </Button>
+          )}
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function FavoritesDashboard({ jobs }: { jobs: JenkinsJob[] }) {
+  const favorites = jobs
+    .filter((j) => j.isFavorite)
+    .slice()
+    .sort((a, b) => a.fullName.localeCompare(b.fullName))
+
+  if (favorites.length === 0) {
+    return (
+      <EmptyState
+        icon="star"
+        title="No favorites yet"
+        description="Star jobs with ☆ in the Jobs tab or on a job page. They show up here with the branch and Mandant that is currently deployed."
+      />
+    )
+  }
+
+  return (
+    <Stack gap="xs">
+      {favorites.map((job) => (
+        <FavoriteCard key={job.fullName} job={job} />
+      ))}
+    </Stack>
+  )
+}
+
 function BuildsHistoryView({
   activeBuilds,
   jobs
@@ -2113,7 +2317,12 @@ function BuildsHistoryView({
                     >
                       {compactText(shortName, 32)}
                     </Button>
-                    <Badge tone="accent">{`#${b.number} Building`}</Badge>
+                    <StatusPill
+                      status="building"
+                      label={`#${b.number} Building`}
+                      tooltip="Show build details"
+                      onPress={() => void openBuildDetail(makeStubJob(b.jobFullName, b.url), b.number)}
+                    />
                   </Row>
                   {folder && (
                     <Text size="xs" tone="secondary">
@@ -2201,7 +2410,12 @@ function BuildsHistoryView({
                     </Button>
                     <Row gap="xs" align="center" wrap>
                       {last.version && <Badge tone="neutral">{last.version}</Badge>}
-                      <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
+                      <StatusPill
+                        status={job.status}
+                        label={`#${last.number} ${statusLabel(job.status)}`}
+                        tooltip="Show build details"
+                        onPress={() => void openBuildDetail(job, last.number)}
+                      />
                     </Row>
                   </Row>
                   {folder && (

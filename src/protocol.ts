@@ -58,6 +58,8 @@ export type JenkinsJob = {
   buildable: boolean
   inQueue: boolean
   lastBuild?: JenkinsBuildSummary | null
+  /** Only loaded for favorites: what is actually deployed when the newest build failed. */
+  lastSuccessfulBuild?: JenkinsBuildSummary | null
   healthScore?: number | null
   isFavorite?: boolean
 }
@@ -102,6 +104,8 @@ export type JenkinsConfigSummary = {
   viewName: string
   /** Parameter names shown in build lists; empty or missing means all. */
   listParameters?: string[]
+  /** Parameter names shown on the favorites dashboard; empty means branch- and Mandant-like names. */
+  dashboardParameters?: string[]
 }
 
 export type JenkinsStage = {
@@ -204,6 +208,7 @@ declare module 'orca' {
         pollIntervalSec?: number
         viewName?: string
         listParameters?: string
+        dashboardParameters?: string
       }
       output: {
         ok: boolean

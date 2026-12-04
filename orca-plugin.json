@@ -91,6 +91,13 @@
         "description": "Comma-separated build parameter names shown in build lists (e.g. BRANCH, MANDANT). Empty shows all parameters.",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "dashboardParameters",
+        "title": "Parameters Shown on the Dashboard",
+        "description": "Comma-separated build parameter names shown for favorites on the dashboard. Empty shows parameters whose name contains BRANCH or MANDANT.",
+        "type": "string",
+        "default": ""
       }
     ]
   }

@@ -40,6 +40,7 @@ type JenkinsConfig = {
   pollIntervalSec: number
   viewName: string
   listParameters: string[]
+  dashboardParameters: string[]
 }
 
 type RawParameterAction = { parameters?: Array<{ name?: string; value?: unknown }> }
@@ -346,7 +347,8 @@ function summarizeConfig(config: JenkinsConfig): JenkinsConfigSummary {
     tokenPreview: maskToken(config.apiToken),
     pollIntervalSec: config.pollIntervalSec,
     viewName: config.viewName,
-    listParameters: config.listParameters
+    listParameters: config.listParameters,
+    dashboardParameters: config.dashboardParameters
   }
 }
 
@@ -370,6 +372,7 @@ async function readConfig(orca: OrcaWorkerApi): Promise<JenkinsConfig> {
     pollSetting,
     viewSetting,
     listParamsSetting,
+    dashboardParamsSetting,
     secretToken,
     storedRaw
   ] = await Promise.all([
@@ -379,6 +382,7 @@ async function readConfig(orca: OrcaWorkerApi): Promise<JenkinsConfig> {
     orca.settings.get('pollIntervalSec'),
     orca.settings.get('viewName'),
     orca.settings.get('listParameters'),
+    orca.settings.get('dashboardParameters'),
     orca.secrets.get(SECRET_TOKEN_KEY),
     orca.storage.get(CONFIG_STORAGE_KEY)
   ])
@@ -407,8 +411,20 @@ async function readConfig(orca: OrcaWorkerApi): Promise<JenkinsConfig> {
     String(listParamsSetting ?? '') ||
       (typeof stored.listParameters === 'string' ? stored.listParameters : '')
   )
+  const dashboardParameters = parseListParameters(
+    String(dashboardParamsSetting ?? '') ||
+      (typeof stored.dashboardParameters === 'string' ? stored.dashboardParameters : '')
+  )
 
-  return { jenkinsUrl, username, apiToken, pollIntervalSec, viewName, listParameters }
+  return {
+    jenkinsUrl,
+    username,
+    apiToken,
+    pollIntervalSec,
+    viewName,
+    listParameters,
+    dashboardParameters
+  }
 }
 
 function isConfigured(config: JenkinsConfig): boolean {
@@ -974,6 +990,43 @@ function updateStatusBar(orca: OrcaWorkerApi, data: JenkinsDashboardData): void 
   })
 }
 
+const MAX_DASHBOARD_FAVORITES = 30
+
+/**
+ * The favorites dashboard shows what is deployed, i.e. the last successful build. When the newest
+ * build is that build we reuse it; otherwise one small request per favorite fetches it. Only
+ * favorites, so the dashboard payload stays small however many jobs Jenkins has.
+ */
+async function attachLastSuccessfulBuilds(
+  config: JenkinsConfig,
+  jobs: JenkinsJob[],
+  signal?: AbortSignal
+): Promise<void> {
+  const favorites = jobs.filter((j) => j.isFavorite).slice(0, MAX_DASHBOARD_FAVORITES)
+  await Promise.all(
+    favorites.map(async (job) => {
+      const last = job.lastBuild
+      if (last && !last.building && last.result === 'SUCCESS') {
+        job.lastSuccessfulBuild = last
+        return
+      }
+      try {
+        const res = await jenkinsFetch(
+          config,
+          `${jobApiPath(job.fullName)}/lastSuccessfulBuild/api/json?tree=${encodeURIComponent(
+            'number,result,building,timestamp,duration,url,displayName,actions[parameters[name,value]]'
+          )}`,
+          { signal }
+        )
+        // 404: the job never succeeded.
+        job.lastSuccessfulBuild = res.ok ? normalizeBuild((await res.json()) as RawJenkinsBuild) : null
+      } catch {
+        // Leave it unset; the dashboard then only shows the newest build.
+      }
+    })
+  )
+}
+
 export async function fetchDashboard(
   orca: OrcaWorkerApi,
   signal?: AbortSignal
@@ -1028,6 +1081,8 @@ export async function fetchDashboard(
       if (wa !== wb) return wa - wb
       return a.fullName.localeCompare(b.fullName)
     })
+
+    await attachLastSuccessfulBuilds(config, jobs, signal)
 
     const queue: JenkinsQueueItem[] = (queueRes.items ?? []).map((item) => {
       const rawBuildNum = item.executable?.number ?? item.task?.nextBuildNumber
@@ -1181,6 +1236,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ? parseListParameters(input.listParameters)
         : existing.listParameters
     const listParametersText = listParameters.join(', ')
+    const dashboardParameters =
+      input.dashboardParameters !== undefined
+        ? parseListParameters(input.dashboardParameters)
+        : existing.dashboardParameters
+    const dashboardParametersText = dashboardParameters.join(', ')
 
     if (!jenkinsUrl || !username || !apiToken) {
       return cleanJson({
@@ -1195,7 +1255,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       apiToken,
       pollIntervalSec,
       viewName,
-      listParameters
+      listParameters,
+      dashboardParameters
     }
 
     try {
@@ -1224,6 +1285,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           pollIntervalSec,
           viewName,
           listParameters: listParametersText,
+          dashboardParameters: dashboardParametersText,
           ...(secretsSaved ? {} : { apiToken })
         })
       } catch {
@@ -1238,7 +1300,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           orca.settings.set('apiToken', ''),
           orca.settings.set('pollIntervalSec', pollIntervalSec),
           orca.settings.set('viewName', viewName),
-          orca.settings.set('listParameters', listParametersText)
+          orca.settings.set('listParameters', listParametersText),
+          orca.settings.set('dashboardParameters', dashboardParametersText)
         ])
       } catch {
         // Optional in mock environments.
@@ -1287,6 +1350,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await orca.settings?.set('apiToken', '')
         await orca.settings?.set('viewName', '')
         await orca.settings?.set('listParameters', '')
+        await orca.settings?.set('dashboardParameters', '')
       } catch {
         // Optional in mock environments
       }
