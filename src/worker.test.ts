@@ -282,3 +282,80 @@ test('fetches jobDetail, triggers parameterized build with crumb, and reads cons
   assert.equal(log.result, 'SUCCESS')
   assert.ok(log.text.includes('Started by user Demo'))
 })
+
+test('parameter helpers parse list settings and collect recent values', () => {
+  assert.deepEqual(main.parseListParameters(' BRANCH, MANDANT;BRANCH\n'), ['BRANCH', 'MANDANT'])
+  assert.deepEqual(main.parseListParameters(''), [])
+  assert.deepEqual(
+    main.extractParameters([
+      { parameters: [{ name: 'BRANCH', value: 'main' }, { name: 'DRY_RUN', value: false }] },
+      { parameters: [{ name: 'SECRET', value: null }] }
+    ]),
+    { BRANCH: 'main', DRY_RUN: 'false' }
+  )
+  const builds = [
+    { number: 3, result: null, building: false, timestamp: 0, duration: 0, url: '', parameters: { BRANCH: 'main' } },
+    { number: 2, result: null, building: false, timestamp: 0, duration: 0, url: '', parameters: { BRANCH: 'feature/x' } },
+    { number: 1, result: null, building: false, timestamp: 0, duration: 0, url: '', parameters: { BRANCH: 'main' } }
+  ]
+  assert.deepEqual(main.collectRecentValues(builds, 'BRANCH'), ['main', 'feature/x'])
+  assert.equal(main.isGitParameter('net.uri.gitparameter.GitParameterDefinition', undefined), true)
+  assert.equal(main.isGitParameter(undefined, 'PT_BRANCH'), true)
+  assert.equal(main.isGitParameter('hudson.model.StringParameterDefinition', 'StringParameterDefinition'), false)
+})
+
+test('console log keeps only the tail of large logs and strips console notes', async () => {
+  const lines = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n')
+  const res = new Response(lines)
+  const tail = await main.readResponseTail(res, 1024)
+  assert.ok(tail.omittedBytes > 0)
+  assert.ok(tail.text.endsWith('line 4999'))
+  assert.ok(tail.text.startsWith('line '))
+  assert.ok(new TextEncoder().encode(tail.text).length <= 1024)
+
+  const small = await main.readResponseTail(new Response('short log'), 1024)
+  assert.equal(small.text, 'short log')
+  assert.equal(small.omittedBytes, 0)
+
+  assert.equal(
+    main.cleanConsoleText('\x1b[8mha:////4ABC==\x1b[0m[Pipeline] echo\r\n\x1b[32mok\x1b[0m'),
+    '[Pipeline] echo\nok'
+  )
+})
+
+test('normalizes build details with git revisions, tests, changes and stages', () => {
+  const detail = main.normalizeBuildDetail(
+    'core/deploy',
+    {
+      number: 7,
+      result: 'FAILURE',
+      building: false,
+      timestamp: 1700000000000,
+      duration: 1000,
+      url: 'https://jenkins.example.dev/job/core/job/deploy/7/',
+      builtOn: 'agent-1',
+      actions: [
+        { causes: [{ shortDescription: 'Started by user Demo' }] },
+        { parameters: [{ name: 'BRANCH', value: 'main' }, { name: 'MANDANT', value: 'acme' }] },
+        {
+          lastBuiltRevision: { SHA1: 'abcdef1234567890', branch: [{ name: 'origin/main' }] },
+          remoteUrls: ['https://git.example.dev/core.git']
+        },
+        { failCount: 2, skipCount: 1, totalCount: 40 }
+      ],
+      changeSets: [
+        { items: [{ commitId: 'c0ffee', msg: 'Fix login', author: { fullName: 'Dev' }, timestamp: 1 }] }
+      ],
+      artifacts: [{ fileName: 'app.jar', relativePath: 'target/app.jar' }]
+    },
+    [{ id: '1', name: 'Build', status: 'SUCCESS', durationMs: 500 }]
+  )
+  assert.equal(detail.build.parameters?.MANDANT, 'acme')
+  assert.deepEqual(detail.causes, ['Started by user Demo'])
+  assert.equal(detail.revisions[0]?.branches[0], 'origin/main')
+  assert.equal(detail.tests?.failCount, 2)
+  assert.equal(detail.changes[0]?.author, 'Dev')
+  assert.equal(detail.artifacts[0]?.relativePath, 'target/app.jar')
+  assert.equal(detail.stages?.length, 1)
+  assert.equal(detail.builtOn, 'agent-1')
+})

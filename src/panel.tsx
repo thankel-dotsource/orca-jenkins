@@ -5,12 +5,14 @@ import {
   Button,
   Callout,
   Card,
-  Code,
+  CodeView,
+  Collapsible,
   EmptyState,
   Heading,
   IconButton,
   Image,
   Input,
+  KeyValue,
   plugin,
   Progress,
   read,
@@ -27,10 +29,12 @@ import {
   Text,
   Textarea,
   type PanelContext,
+  type ReadonlyAtom,
   type Tone
 } from 'orca'
 import type {
   JenkinsActiveBuild,
+  JenkinsBuildDetail,
   JenkinsBuildSummary,
   JenkinsConsoleLog,
   JenkinsDashboardData,
@@ -67,16 +71,36 @@ const configUserAtom = atom<string>('')
 const configTokenAtom = atom<string>('')
 const configPollAtom = atom<string>('30')
 const configViewAtom = atom<string>('')
+const configListParamsAtom = atom<string>('')
 
 const selectedJobAtom = atom<JenkinsJob | null>(null)
 const jobDetailAtom = atom<JenkinsJobDetail | null>(null)
 const detailLoadingAtom = atom<boolean>(false)
 
+const selectedBuildAtom = atom<number | null>(null)
+const buildDetailAtom = atom<JenkinsBuildDetail | null>(null)
+const buildDetailLoadingAtom = atom<boolean>(false)
+
+type ParamChoicesState = { loading: boolean; choices: string[]; error?: string }
+
 const showParamsFormAtom = atom<boolean>(false)
 const paramValuesAtom = atom<Record<string, string | boolean>>({})
+const paramChoicesAtom = atom<Record<string, ParamChoicesState>>({})
 
 const consoleLogAtom = atom<JenkinsConsoleLog | null>(null)
 const consoleLoadingAtom = atom<boolean>(false)
+
+const autoRefreshAtom = atom<boolean>('autoRefresh', true, { persist: 'plugin' })
+const CONSOLE_REFRESH_MS = 3000
+const BUILD_REFRESH_MS = 5000
+const JOB_REFRESH_MS = 10000
+const LATEST_OUTPUT_LINES = 40
+let panelVisible: ReadonlyAtom<boolean> | null = null
+let lastAutoRefreshAt = 0
+let autoRefreshInFlight = false
+
+// Large logs make the panel sluggish; the worker already limits what it sends.
+const CONSOLE_DISPLAY_CHARS = 150_000
 
 let activeSignal: AbortSignal | null = null
 
@@ -144,6 +168,52 @@ function populateSettingsForm(data: JenkinsDashboardData | null): void {
   set(configTokenAtom, '')
   set(configPollAtom, String(cfg?.pollIntervalSec ?? 30))
   set(configViewAtom, cfg?.viewName ?? '')
+  set(configListParamsAtom, (cfg?.listParameters ?? []).join(', '))
+}
+
+/** `BRANCH: main · MANDANT: acme`, limited to the configured names (all when none are set). */
+function formatParameters(
+  params: Record<string, string> | undefined,
+  only: readonly string[] | undefined
+): string {
+  if (!params) return ''
+  const names = only && only.length > 0 ? only : Object.keys(params)
+  return names
+    .filter((n) => typeof params[n] === 'string' && params[n].trim().length > 0)
+    .map((n) => `${n}: ${params[n]}`)
+    .join(' · ')
+}
+
+function ParamsLine({ params }: { params: Record<string, string> | undefined }) {
+  const only = read(dashboardAtom)?.config?.listParameters
+  const text = formatParameters(params, only)
+  if (!text) return null
+  return (
+    <Text size="xs" muted truncate>
+      {text}
+    </Text>
+  )
+}
+
+/** Jenkins build URLs end with a slash; the job URL plus number is the fallback. */
+function buildUrl(job: JenkinsJob, build: { number: number; url?: string }): string {
+  if (build.url) return build.url.endsWith('/') ? build.url : `${build.url}/`
+  if (!job.url) return ''
+  const base = job.url.endsWith('/') ? job.url : `${job.url}/`
+  return `${base}${build.number}/`
+}
+
+function OpenInJenkinsButton({ url, label }: { url: string; label?: string }) {
+  if (!url) return null
+  return (
+    <IconButton
+      icon="open-external"
+      label={label ?? 'Open in Jenkins'}
+      size="xs"
+      variant="ghost"
+      onPress={() => void shell.openExternal(url)}
+    />
+  )
 }
 
 async function loadDashboard(force = false): Promise<void> {
@@ -193,7 +263,10 @@ function incrementVersion(version: string): string {
 async function openJobDetail(job: JenkinsJob): Promise<void> {
   set(selectedJobAtom, job)
   set(consoleLogAtom, null)
+  set(selectedBuildAtom, null)
+  set(buildDetailAtom, null)
   set(showParamsFormAtom, false)
+  set(paramChoicesAtom, {})
   set(detailLoadingAtom, true)
   try {
     const detail = await plugin.request('jenkins.jobDetail', { fullName: job.fullName })
@@ -244,6 +317,90 @@ async function openJobDetail(job: JenkinsJob): Promise<void> {
   }
 }
 
+/** Job detail is the page under build detail and console; load it when we jumped past it. */
+function ensureJobDetailLoaded(job: JenkinsJob): void {
+  const detail = read(jobDetailAtom)
+  if ((!detail || detail.job.fullName !== job.fullName) && !read(detailLoadingAtom)) {
+    void openJobDetail(job)
+  }
+}
+
+async function openBuildDetail(job: JenkinsJob, buildNumber: number): Promise<void> {
+  const detail = read(jobDetailAtom)
+  if (detail && detail.job.fullName !== job.fullName) {
+    set(jobDetailAtom, null)
+  }
+  set(selectedJobAtom, job)
+  set(consoleLogAtom, null)
+  set(selectedBuildAtom, buildNumber)
+  set(buildDetailAtom, null)
+  set(buildDetailLoadingAtom, true)
+  try {
+    const res = await plugin.request('jenkins.buildDetail', { fullName: job.fullName, buildNumber })
+    if (isAborted()) return
+    if (read(selectedBuildAtom) === buildNumber) set(buildDetailAtom, res)
+  } catch (err) {
+    if (isAborted()) return
+    set(feedbackAtom, {
+      tone: 'danger',
+      title: 'Failed to load build details',
+      message: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    if (!isAborted()) set(buildDetailLoadingAtom, false)
+  }
+}
+
+async function loadParamChoices(fullName: string, params: JenkinsParameterDef[]): Promise<void> {
+  const dynamic = params.filter((p) => p.choiceSource === 'git')
+  if (dynamic.length === 0) return
+  const loading: Record<string, ParamChoicesState> = { ...read(paramChoicesAtom) }
+  for (const p of dynamic) loading[p.name] = { loading: true, choices: [] }
+  set(paramChoicesAtom, loading)
+
+  await Promise.all(
+    dynamic.map(async (p) => {
+      let next: ParamChoicesState
+      try {
+        const res = await plugin.request('jenkins.parameterChoices', { fullName, name: p.name })
+        next = { loading: false, choices: res.choices, ...(res.error ? { error: res.error } : {}) }
+      } catch (err) {
+        next = { loading: false, choices: [], error: err instanceof Error ? err.message : String(err) }
+      }
+      if (isAborted()) return
+      set(paramChoicesAtom, { ...read(paramChoicesAtom), [p.name]: next })
+      // Preselect the first branch when the field is still empty.
+      const values = read(paramValuesAtom)
+      if (next.choices.length > 0 && !String(values[p.name] ?? '').trim()) {
+        set(paramValuesAtom, { ...values, [p.name]: next.choices[0] ?? '' })
+      }
+    })
+  )
+}
+
+function showParamsForm(fullName: string, params: JenkinsParameterDef[]): void {
+  set(showParamsFormAtom, true)
+  const choices = read(paramChoicesAtom)
+  const missing = params.filter((p) => p.choiceSource === 'git' && !choices[p.name])
+  if (missing.length > 0) void loadParamChoices(fullName, missing)
+}
+
+/** Opens "Build with Parameters" prefilled with the parameters of an earlier build. */
+async function openRebuild(job: JenkinsJob, build: JenkinsBuildSummary): Promise<void> {
+  await openJobDetail(job)
+  if (isAborted()) return
+  const detail = read(jobDetailAtom)
+  if (!detail || detail.parameters.length === 0) return
+  const values = { ...read(paramValuesAtom) }
+  for (const p of detail.parameters) {
+    const previous = build.parameters?.[p.name]
+    if (previous === undefined || p.type.includes('Password')) continue
+    values[p.name] = p.type.includes('Boolean') ? previous === 'true' : previous
+  }
+  set(paramValuesAtom, values)
+  showParamsForm(detail.job.fullName, detail.parameters)
+}
+
 async function openConsoleLog(fullName: string, buildNumber: number): Promise<void> {
   set(consoleLoadingAtom, true)
   try {
@@ -268,12 +425,130 @@ async function openConsoleLog(fullName: string, buildNumber: number): Promise<vo
   }
 }
 
+/** Fetches only what was written since `log.textSize` and appends it. */
+async function appendConsoleLog(fullName: string, log: JenkinsConsoleLog): Promise<void> {
+  const next = await plugin.request('jenkins.consoleLog', {
+    fullName,
+    buildNumber: log.buildNumber,
+    start: log.textSize
+  })
+  const current = read(consoleLogAtom)
+  // The person may have navigated away or reloaded while the request ran.
+  if (isAborted() || !current || current.fullName !== fullName || current.buildNumber !== log.buildNumber) {
+    return
+  }
+  if (next.error) {
+    set(consoleLogAtom, { ...current, error: next.error })
+    return
+  }
+  // A gap (the new part alone was too large) cannot be stitched; show the fresh tail instead.
+  let text = next.omittedBytes ? next.text : current.text + next.text
+  // Only used to tell the person that the start is missing; characters approximate bytes.
+  let omittedBytes = next.omittedBytes
+    ? log.textSize + next.omittedBytes
+    : current.omittedBytes ?? 0
+  if (text.length > CONSOLE_DISPLAY_CHARS) {
+    omittedBytes += text.length - CONSOLE_DISPLAY_CHARS
+    text = text.slice(text.length - CONSOLE_DISPLAY_CHARS)
+  }
+  set(consoleLogAtom, {
+    ...next,
+    text,
+    ...(omittedBytes > 0 ? { omittedBytes } : {})
+  })
+}
+
+/** Reloads the job detail without resetting the parameter form or navigation. */
+async function refreshJobDetailSilently(job: JenkinsJob): Promise<void> {
+  const detail = await plugin.request('jenkins.jobDetail', { fullName: job.fullName })
+  if (isAborted() || detail.error) return
+  const current = read(selectedJobAtom)
+  if (current?.fullName === job.fullName) set(jobDetailAtom, detail)
+}
+
+async function refreshBuildDetailSilently(job: JenkinsJob, buildNumber: number): Promise<void> {
+  const detail = await plugin.request('jenkins.buildDetail', { fullName: job.fullName, buildNumber })
+  if (isAborted() || detail.error) return
+  if (read(selectedJobAtom)?.fullName === job.fullName && read(selectedBuildAtom) === buildNumber) {
+    set(buildDetailAtom, detail)
+  }
+}
+
+/**
+ * Runs every second; refreshes whatever is on screen while it is still changing: the console of
+ * a running build, the detail of a running build, or a job with running or queued builds.
+ */
+function autoRefreshTick(): void {
+  if (isAborted() || autoRefreshInFlight || !read(autoRefreshAtom)) return
+  if (panelVisible && !read(panelVisible)) return
+  const job = read(selectedJobAtom)
+  if (!job || read(showSettingsAtom)) return
+
+  let interval = 0
+  let run: (() => Promise<void>) | null = null
+  const log = read(consoleLogAtom)
+  const buildNumber = read(selectedBuildAtom)
+  if (log) {
+    if (log.building && !read(consoleLoadingAtom)) {
+      interval = CONSOLE_REFRESH_MS
+      run = () => appendConsoleLog(job.fullName, log)
+    }
+  } else if (buildNumber !== null) {
+    const detail = read(buildDetailAtom)
+    if (detail?.build.building && !read(buildDetailLoadingAtom)) {
+      interval = BUILD_REFRESH_MS
+      run = () => refreshBuildDetailSilently(job, buildNumber)
+    }
+  } else {
+    const detail = read(jobDetailAtom)
+    const active =
+      detail &&
+      detail.job.fullName === job.fullName &&
+      (detail.job.building || detail.job.inQueue || detail.builds.some((b) => b.building))
+    if (active && !read(detailLoadingAtom)) {
+      interval = JOB_REFRESH_MS
+      run = () => refreshJobDetailSilently(job)
+    }
+  }
+
+  if (!run || Date.now() - lastAutoRefreshAt < interval) return
+  lastAutoRefreshAt = Date.now()
+  autoRefreshInFlight = true
+  run()
+    .catch(() => {
+      // A failed background refresh is retried on the next tick.
+    })
+    .finally(() => {
+      autoRefreshInFlight = false
+    })
+}
+
+/**
+ * The worker polls the dashboard; when it reports a new or finished build for the job on screen,
+ * reload that job's detail even if nothing there was running before (e.g. a build started in
+ * Jenkins).
+ */
+function refreshJobDetailOnDashboardChange(data: JenkinsDashboardData): void {
+  if (!read(autoRefreshAtom)) return
+  const job = read(selectedJobAtom)
+  const detail = read(jobDetailAtom)
+  if (!job || !detail || read(selectedBuildAtom) !== null || read(consoleLogAtom)) return
+  if (detail.job.fullName !== job.fullName || read(detailLoadingAtom)) return
+  const fresh = data.jobs.find((j) => j.fullName === job.fullName)?.lastBuild
+  const known = detail.builds[0]
+  if (!fresh) return
+  if (!known || fresh.number !== known.number || fresh.building !== known.building) {
+    void refreshJobDetailSilently(job).catch(() => {})
+  }
+}
+
 async function handleSaveConfig(): Promise<void> {
   const jenkinsUrl = read(configUrlAtom).trim()
   const username = read(configUserAtom).trim()
   const apiToken = read(configTokenAtom).trim()
   const pollIntervalSec = parseInt(read(configPollAtom).trim(), 10) || 30
   const viewName = read(configViewAtom).trim()
+  const listParameters = read(configListParamsAtom).trim()
 
   set(busyActionAtom, 'saveConfig')
   try {
@@ -282,7 +557,8 @@ async function handleSaveConfig(): Promise<void> {
       username,
       ...(apiToken ? { apiToken } : {}),
       pollIntervalSec,
-      viewName
+      viewName,
+      listParameters
     })
     if (isAborted()) return
     if (!res.ok) {
@@ -323,6 +599,8 @@ async function handleClearConfig(): Promise<void> {
     set(dashboardAtom, res.dashboard)
     set(selectedJobAtom, null)
     set(jobDetailAtom, null)
+    set(selectedBuildAtom, null)
+    set(buildDetailAtom, null)
     set(consoleLogAtom, null)
     set(showSettingsAtom, false)
     populateSettingsForm(res.dashboard)
@@ -439,6 +717,7 @@ function SettingsView({ data }: { data: JenkinsDashboardData | null }) {
   const token = read(configTokenAtom)
   const pollSec = read(configPollAtom)
   const viewName = read(configViewAtom)
+  const listParams = read(configListParamsAtom)
   const busy = read(busyActionAtom)
   const hasExistingToken = Boolean(data?.config?.hasToken)
 
@@ -499,6 +778,19 @@ function SettingsView({ data }: { data: JenkinsDashboardData | null }) {
           </Box>
         </Row>
 
+        <Stack gap="xs">
+          <Input
+            label="Parameters shown in build lists (optional)"
+            placeholder="e.g. BRANCH, MANDANT – empty shows all"
+            value={listParams}
+            onChange={(v) => set(configListParamsAtom, v)}
+          />
+          <Text size="xs" muted>
+            Comma-separated parameter names, shown in this order. Build details always show all
+            parameters.
+          </Text>
+        </Stack>
+
         <Row gap="sm" justify="between">
           <Button
             variant="solid"
@@ -525,12 +817,32 @@ function SettingsView({ data }: { data: JenkinsDashboardData | null }) {
   )
 }
 
+const BUILT_IN_PARAMETER_CLASSES = /^hudson\.model\.(String|Boolean|Choice|Text|Password|Run|File)ParameterDefinition$/
+
 function ParameterField({ param }: { param: JenkinsParameterDef }) {
   const values = read(paramValuesAtom)
+  const dynamic = read(paramChoicesAtom)[param.name]
   const current = values[param.name]
   const updateValue = (val: string | boolean) => {
     set(paramValuesAtom, { ...read(paramValuesAtom), [param.name]: val })
   }
+
+  const isPassword = param.type.includes('Password')
+  const staticChoices = param.choices && param.choices.length > 0 ? param.choices : null
+  const dynamicChoices = dynamic && dynamic.choices.length > 0 ? dynamic.choices : null
+  const choices = staticChoices ?? dynamicChoices
+  const currentText = String(current ?? '')
+  // Keep a value Jenkins no longer lists (e.g. a rebuild of a deleted branch) selectable.
+  const choiceOptions = choices
+    ? [...(currentText && !choices.includes(currentText) ? [currentText] : []), ...choices].map(
+        (c) => ({ label: c, value: c })
+      )
+    : []
+  const recent = !choices && !isPassword ? (param.recentValues ?? []) : []
+  const pluginType =
+    param.className && !BUILT_IN_PARAMETER_CLASSES.test(param.className)
+      ? param.className.slice(param.className.lastIndexOf('.') + 1)
+      : null
 
   return (
     <Stack gap="xs">
@@ -540,11 +852,18 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
           checked={Boolean(current)}
           onChange={(checked) => updateValue(checked)}
         />
-      ) : param.choices && param.choices.length > 0 ? (
+      ) : dynamic?.loading && !staticChoices ? (
+        <Row gap="xs" align="center">
+          <Text size="sm" weight="semibold">
+            {param.name}
+          </Text>
+          <Spinner label={`Loading choices for ${param.name}`} labelHidden />
+        </Row>
+      ) : choices ? (
         <Select
           label={param.name}
-          value={String(current ?? param.choices[0] ?? '')}
-          options={param.choices.map((c) => ({ label: c, value: c }))}
+          value={currentText || choices[0] || ''}
+          options={choiceOptions}
           onChange={(v) => updateValue(v)}
         />
       ) : param.type.includes('Text') ? (
@@ -561,6 +880,26 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
           value={String(current ?? '')}
           onChange={(v) => updateValue(v)}
         />
+      )}
+      {recent.length > 0 && (
+        <Select
+          label={`Recently used ${param.name}`}
+          labelHidden
+          placeholder={`Recently used (${recent.length})…`}
+          value={recent.includes(currentText) ? currentText : ''}
+          options={recent.map((v) => ({ label: v, value: v }))}
+          onChange={(v) => updateValue(v)}
+        />
+      )}
+      {dynamic?.error && (
+        <Text size="xs" tone="warning">
+          {`Could not load choices from Jenkins: ${dynamic.error}`}
+        </Text>
+      )}
+      {pluginType && !choices && (
+        <Text size="xs" muted>
+          {`${pluginType}: choices are computed by Jenkins and cannot be loaded here${recent.length > 0 ? ' – pick a recently used value or type one' : ''}.`}
+        </Text>
       )}
       {param.description && (
         <Text size="xs" tone="secondary">
@@ -587,16 +926,29 @@ function ConsoleLogView({
 }) {
   const loading = read(consoleLoadingAtom)
   const busy = read(busyActionAtom)
+  const selectedBuild = read(selectedBuildAtom)
   const rawText = formatConsoleOutput(log.text || '(No console output yet)')
-  const maxChars = 14000
-  const truncated = rawText.length > maxChars
-  const displayText = truncated ? rawText.slice(rawText.length - maxChars) : rawText
+  const truncated = rawText.length > CONSOLE_DISPLAY_CHARS
+  const displayText = truncated ? rawText.slice(rawText.length - CONSOLE_DISPLAY_CHARS) : rawText
+  const url = buildUrl(job, { number: log.buildNumber })
+  const shortened = truncated || Boolean(log.omittedBytes)
+  const autoRefresh = read(autoRefreshAtom)
+  // The full log scrolls inside its own box and starts at the top, so while a build runs the
+  // newest lines get their own always-visible box.
+  const latestLines = log.building ? displayText.split('\n').slice(-LATEST_OUTPUT_LINES).join('\n') : ''
 
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Button size="xs" variant="ghost" onPress={() => set(consoleLogAtom, null)}>
-          ← Back to Job
+        <Button
+          size="xs"
+          variant="ghost"
+          onPress={() => {
+            set(consoleLogAtom, null)
+            if (selectedBuild === null) ensureJobDetailLoaded(job)
+          }}
+        >
+          {selectedBuild === null ? '← Back to Job' : '← Back to Build'}
         </Button>
         <Row gap="xs" align="center">
           <Badge tone={statusTone(log.building ? 'building' : log.result)}>
@@ -621,6 +973,10 @@ function ConsoleLogView({
             disabled={loading}
             onPress={() => void openConsoleLog(job.fullName, log.buildNumber)}
           />
+          <AutoRefreshToggle />
+          {url && (
+            <OpenInJenkinsButton url={`${url}console`} label="Open console in Jenkins" />
+          )}
         </Row>
       </Row>
 
@@ -637,15 +993,313 @@ function ConsoleLogView({
         </Callout>
       )}
 
-      {truncated && (
-        <Text size="xs" tone="secondary">
-          Showing last {maxChars.toLocaleString()} characters of console output.
-        </Text>
+      {shortened && (
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Text size="xs" muted>
+            {`Showing the end of the log (${formatBytes(log.textSize)} in total).`}
+          </Text>
+          {url && (
+            <Button
+              size="xs"
+              variant="outline"
+              icon="open-external"
+              onPress={() => void shell.openExternal(`${url}consoleText`)}
+            >
+              Full log
+            </Button>
+          )}
+        </Row>
       )}
 
-      <Box border={true} background="muted" radius="sm" padding="sm">
-        <Code block>{displayText}</Code>
-      </Box>
+      {log.building ? (
+        <Stack gap="sm">
+          <Text size="xs" muted>
+            {autoRefresh
+              ? `Latest output · following live every ${CONSOLE_REFRESH_MS / 1000}s`
+              : 'Latest output · auto-refresh paused'}
+          </Text>
+          <CodeView
+            code={latestLines}
+            label={`Latest console output of ${job.fullName} #${log.buildNumber}`}
+            wrap
+            maxHeight="none"
+          />
+          <Collapsible title="Full log">
+            <CodeView
+              code={displayText}
+              label={`Console output of ${job.fullName} #${log.buildNumber}`}
+              wrap
+              maxHeight="lg"
+            />
+          </Collapsible>
+        </Stack>
+      ) : (
+        <CodeView
+          code={displayText}
+          label={`Console output of ${job.fullName} #${log.buildNumber}`}
+          wrap
+          maxHeight="lg"
+        />
+      )}
+    </Stack>
+  )
+}
+
+function AutoRefreshToggle() {
+  const on = read(autoRefreshAtom)
+  return (
+    <IconButton
+      icon={on ? 'pause' : 'play'}
+      label={on ? 'Pause auto-refresh' : 'Resume auto-refresh'}
+      size="xs"
+      variant="ghost"
+      tone={on ? 'accent' : 'neutral'}
+      onPress={() => set(autoRefreshAtom, !on)}
+    />
+  )
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function stageTone(status: string): Tone {
+  const s = status.toUpperCase()
+  if (s === 'SUCCESS') return 'success'
+  if (s === 'FAILED' || s === 'FAILURE') return 'danger'
+  if (s === 'UNSTABLE') return 'warning'
+  if (s === 'IN_PROGRESS' || s === 'PAUSED_PENDING_INPUT') return 'accent'
+  return 'neutral'
+}
+
+function BuildDetailView({ job, buildNumber }: { job: JenkinsJob; buildNumber: number }) {
+  const detail = read(buildDetailAtom)
+  const loading = read(buildDetailLoadingAtom)
+  const busy = read(busyActionAtom)
+  const jobDetail = read(jobDetailAtom)
+  const b = detail?.build
+  const url = buildUrl(job, b ?? { number: buildNumber })
+  const params = b?.parameters ?? {}
+  const paramNames = Object.keys(params)
+  const canRebuild = job.buildable && paramNames.length > 0
+
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Button
+          size="xs"
+          variant="ghost"
+          onPress={() => {
+            set(selectedBuildAtom, null)
+            set(buildDetailAtom, null)
+            ensureJobDetailLoaded(job)
+          }}
+        >
+          ← Back to Job
+        </Button>
+        <Row gap="xs" align="center">
+          <IconButton
+            icon="refresh"
+            label="Refresh Build"
+            size="xs"
+            variant="ghost"
+            disabled={loading}
+            onPress={() => void openBuildDetail(job, buildNumber)}
+          />
+          <AutoRefreshToggle />
+          <OpenInJenkinsButton url={url} />
+        </Row>
+      </Row>
+
+      <Card>
+        <Stack gap="sm">
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Stack gap="xs">
+              <Heading level={3}>{`${job.name} #${buildNumber}`}</Heading>
+              {job.folder && (
+                <Text size="xs" muted>
+                  {job.folder}
+                </Text>
+              )}
+            </Stack>
+            {b && (
+              <Badge tone={statusTone(b.building ? 'building' : b.result)}>
+                {b.building ? 'Building' : b.result ?? 'Pending'}
+              </Badge>
+            )}
+          </Row>
+
+          {b?.building && b.estimatedDuration && b.estimatedDuration > 0 && (
+            <Progress label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
+          )}
+
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              variant="outline"
+              onPress={() => void openConsoleLog(job.fullName, buildNumber)}
+            >
+              Console
+            </Button>
+            {canRebuild && b && (
+              <Button
+                size="xs"
+                variant="outline"
+                tone="accent"
+                tooltip="Open Build with Parameters prefilled with this build's values"
+                onPress={() => void openRebuild(jobDetail?.job ?? job, b)}
+              >
+                Rebuild…
+              </Button>
+            )}
+            {b?.building && (
+              <Button
+                size="xs"
+                variant="outline"
+                tone="danger"
+                disabled={busy === `stop:${job.fullName}:${buildNumber}`}
+                onPress={() => void handleStopBuild(job.fullName, buildNumber)}
+              >
+                Stop
+              </Button>
+            )}
+          </Row>
+        </Stack>
+      </Card>
+
+      {loading && !detail && (
+        <Row justify="center">
+          <Spinner label="Loading build" />
+        </Row>
+      )}
+
+      {detail?.error && (
+        <Callout tone="danger" title="Error loading build">
+          {detail.error}
+        </Callout>
+      )}
+
+      {detail && b && !detail.error && (
+        <Stack gap="sm">
+          <KeyValue
+            label="Overview"
+            items={[
+              ...(b.displayName && b.displayName !== `#${b.number}`
+                ? [{ label: 'Name', value: b.displayName }]
+                : []),
+              {
+                label: 'Started',
+                value: b.timestamp ? new Date(b.timestamp).toLocaleString() : '–'
+              },
+              {
+                label: 'Duration',
+                value: b.building ? `running ${formatDuration(Date.now() - b.timestamp)}` : formatDuration(b.duration)
+              },
+              ...detail.causes.map((c) => ({ label: 'Cause', value: c })),
+              ...(detail.builtOn ? [{ label: 'Agent', value: detail.builtOn }] : []),
+              ...(detail.tests
+                ? [
+                    {
+                      label: 'Tests',
+                      value: `${detail.tests.totalCount} total · ${detail.tests.failCount} failed · ${detail.tests.skipCount} skipped`,
+                      tone: (detail.tests.failCount > 0 ? 'danger' : 'success') as Tone
+                    }
+                  ]
+                : [])
+            ]}
+          />
+
+          {detail.description && (
+            <Text size="sm" muted>
+              {detail.description}
+            </Text>
+          )}
+
+          {paramNames.length > 0 && (
+            <Collapsible title={`Parameters (${paramNames.length})`} defaultOpen>
+              <KeyValue
+                label="Parameters"
+                items={paramNames.map((n) => ({ label: n, value: params[n] ?? '', code: true }))}
+              />
+            </Collapsible>
+          )}
+
+          {detail.revisions.length > 0 && (
+            <Collapsible title={`Git (${detail.revisions.length})`} defaultOpen>
+              <KeyValue
+                label="Git revisions"
+                items={detail.revisions.flatMap((r) => [
+                  {
+                    label: r.branches.join(', ') || 'Revision',
+                    value: r.sha1.slice(0, 12),
+                    code: true
+                  },
+                  ...r.remoteUrls.map((u) => ({ label: 'Repository', value: u }))
+                ])}
+              />
+            </Collapsible>
+          )}
+
+          {detail.stages && detail.stages.length > 0 && (
+            <Collapsible title={`Stages (${detail.stages.length})`} defaultOpen>
+              <Stack gap="xs">
+                {detail.stages.map((s) => (
+                  <Row key={s.id} justify="between" align="center" gap="xs">
+                    <Text size="sm" truncate>
+                      {s.name}
+                    </Text>
+                    <Row gap="xs" align="center">
+                      <Text size="xs" muted>
+                        {formatDuration(s.durationMs)}
+                      </Text>
+                      <Badge tone={stageTone(s.status)}>{s.status.replace(/_/g, ' ')}</Badge>
+                    </Row>
+                  </Row>
+                ))}
+              </Stack>
+            </Collapsible>
+          )}
+
+          {detail.changes.length > 0 && (
+            <Collapsible title={`Changes (${detail.changes.length})`}>
+              <Stack gap="xs">
+                {detail.changes.map((c) => (
+                  <Stack key={c.commitId} gap="none">
+                    <Text size="sm" truncate>
+                      {c.message.split('\n')[0] || c.commitId}
+                    </Text>
+                    <Text size="xs" muted>
+                      {`${c.commitId.slice(0, 10)}${c.author ? ` · ${c.author}` : ''}${c.timestamp ? ` · ${formatRelativeTime(c.timestamp)}` : ''}`}
+                    </Text>
+                  </Stack>
+                ))}
+              </Stack>
+            </Collapsible>
+          )}
+
+          {detail.artifacts.length > 0 && (
+            <Collapsible title={`Artifacts (${detail.artifacts.length})`}>
+              <Stack gap="xs">
+                {detail.artifacts.map((a) => (
+                  <Row key={a.relativePath} justify="between" align="center" gap="xs">
+                    <Text size="sm" truncate>
+                      {a.relativePath}
+                    </Text>
+                    {url && (
+                      <OpenInJenkinsButton
+                        url={`${url}artifact/${a.relativePath.split('/').map(encodeURIComponent).join('/')}`}
+                        label={`Open ${a.fileName} in Jenkins`}
+                      />
+                    )}
+                  </Row>
+                ))}
+              </Stack>
+            </Collapsible>
+          )}
+        </Stack>
+      )}
     </Stack>
   )
 }
@@ -656,9 +1310,13 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
   const consoleLog = read(consoleLogAtom)
   const showParams = read(showParamsFormAtom)
   const busy = read(busyActionAtom)
+  const selectedBuild = read(selectedBuildAtom)
 
   if (consoleLog) {
     return <ConsoleLogView job={job} log={consoleLog} />
+  }
+  if (selectedBuild !== null) {
+    return <BuildDetailView job={job} buildNumber={selectedBuild} />
   }
 
   const activeJob = detail?.job ?? job
@@ -704,6 +1362,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
             disabled={loading}
             onPress={() => void openJobDetail(activeJob)}
           />
+          <AutoRefreshToggle />
         </Row>
       </Row>
 
@@ -738,7 +1397,11 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                   size="sm"
                   variant="solid"
                   tone="accent"
-                  onPress={() => set(showParamsFormAtom, !showParams)}
+                  onPress={() =>
+                    showParams
+                      ? set(showParamsFormAtom, false)
+                      : showParamsForm(activeJob.fullName, parameters)
+                  }
                 >
                   {showParams ? 'Hide Parameters' : `Build with Parameters (${parameters.length})`}
                 </Button>
@@ -794,15 +1457,20 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
               <Stack gap="xs">
                 <Row justify="between" align="center">
                   <Row gap="xs" align="center" wrap>
-                    <Text size="sm" weight="semibold">
-                      #{b.number}
-                    </Text>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      tooltip="Show build details"
+                      onPress={() => void openBuildDetail(activeJob, b.number)}
+                    >
+                      {`#${b.number}`}
+                    </Button>
                     <Badge tone={statusTone(b.building ? 'building' : b.result)}>
                       {b.building ? 'Building' : b.result ?? 'Pending'}
                     </Badge>
                     {b.version && <Badge tone="neutral">{b.version}</Badge>}
                   </Row>
-                  <Row gap="xs">
+                  <Row gap="xs" align="center">
                     {b.building && (
                       <Button
                         size="xs"
@@ -821,12 +1489,22 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                     >
                       Console
                     </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onPress={() => void openBuildDetail(activeJob, b.number)}
+                    >
+                      Details
+                    </Button>
+                    <OpenInJenkinsButton url={buildUrl(activeJob, b)} />
                   </Row>
                 </Row>
 
                 {b.building && b.estimatedDuration && b.estimatedDuration > 0 && (
                   <Progress label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
                 )}
+
+                <ParamsLine params={b.parameters} />
 
                 <Row justify="between" align="center">
                   <Text size="xs" tone="secondary">
@@ -880,6 +1558,8 @@ function JobCard({ job }: { job: JenkinsJob }) {
           <Progress label={`${job.name} progress`} value={buildProgressPercent(last)} />
         )}
 
+        <ParamsLine params={last?.parameters} />
+
         <Row justify="between" align="center">
           <Text size="xs" tone="secondary">
             {last
@@ -893,6 +1573,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
                 variant="ghost"
                 onPress={() => {
                   set(selectedJobAtom, job)
+                  set(selectedBuildAtom, null)
                   void openConsoleLog(job.fullName, last.number)
                 }}
               >
@@ -1090,8 +1771,12 @@ export function setup(ctx: PanelContext): void {
       if (data.needsSetup && prevData === null) {
         populateSettingsForm(data)
       }
+      refreshJobDetailOnDashboardChange(data as JenkinsDashboardData)
     })
   )
+  panelVisible = ctx.visible
+  const ticker = setInterval(autoRefreshTick, 1000)
+  ctx.subscriptions.push({ dispose: () => clearInterval(ticker) })
   void loadDashboard(false)
 }
 
@@ -1403,15 +2088,25 @@ function BuildsHistoryView({
                   />
                 )}
 
+                <ParamsLine params={b.parameters} />
                 <Text size="xs" tone="secondary">
                   {`${b.executor ?? 'Executor'} · started ${formatRelativeTime(b.timestamp)}`}
                 </Text>
-                <Row justify="end" gap="xs">
+                <Row justify="end" gap="xs" align="center">
+                  <OpenInJenkinsButton url={b.url} />
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onPress={() => void openBuildDetail(makeStubJob(b.jobFullName, b.url), b.number)}
+                  >
+                    Details
+                  </Button>
                   <Button
                     size="xs"
                     variant="outline"
                     onPress={() => {
                       set(selectedJobAtom, makeStubJob(b.jobFullName, b.url))
+                      set(selectedBuildAtom, null)
                       void openConsoleLog(b.jobFullName, b.number)
                     }}
                   >
@@ -1466,23 +2161,33 @@ function BuildsHistoryView({
                       {folder}
                     </Text>
                   )}
+                  <ParamsLine params={last.parameters} />
                   <Row justify="between" align="center" gap="xs" wrap>
                     <Text size="xs" tone="secondary">
                       {`${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`}
                     </Text>
-                    <Row gap="xs">
+                    <Row gap="xs" align="center">
+                      <OpenInJenkinsButton url={buildUrl(job, last)} />
                       <Button
                         size="xs"
                         variant="ghost"
                         onPress={() => {
                           set(selectedJobAtom, job)
+                          set(selectedBuildAtom, null)
                           void openConsoleLog(job.fullName, last.number)
                         }}
                       >
                         Console
                       </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onPress={() => void openBuildDetail(job, last.number)}
+                      >
+                        Details
+                      </Button>
                       <Button size="xs" variant="outline" onPress={() => void openJobDetail(job)}>
-                        Open
+                        Job
                       </Button>
                     </Row>
                   </Row>

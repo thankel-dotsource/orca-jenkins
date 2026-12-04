@@ -1,7 +1,10 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, Tone } from 'orca/worker'
 import type {
   JenkinsActiveBuild,
+  JenkinsArtifact,
+  JenkinsBuildDetail,
   JenkinsBuildSummary,
+  JenkinsChange,
   JenkinsConfigSummary,
   JenkinsConsoleLog,
   JenkinsDashboardData,
@@ -10,11 +13,12 @@ import type {
   JenkinsJobDetail,
   JenkinsJobStatus,
   JenkinsParameterDef,
-  JenkinsQueueItem
+  JenkinsQueueItem,
+  JenkinsStage
 } from './protocol'
 import './protocol'
 
-export const CURRENT_VERSION = '1.0.4'
+export const CURRENT_VERSION = '1.1.0'
 const CACHE_KEY = 'cachedDashboard'
 const CONFIG_STORAGE_KEY = 'jenkinsConfig'
 const FAVORITES_STORAGE_KEY = 'jenkinsFavorites'
@@ -23,6 +27,10 @@ const DEFAULT_POLL_INTERVAL_SEC = 30
 const MIN_POLL_INTERVAL_SEC = 10
 const MAX_POLL_INTERVAL_SEC = 3600
 const REQUEST_TIMEOUT_MS = 12000
+// Panel requests are capped at 1 MiB of JSON; keep the console tail well below that so
+// escaping and the surrounding fields still fit.
+const CONSOLE_TAIL_BYTES = 384 * 1024
+const MAX_RECENT_VALUES = 15
 
 type JenkinsConfig = {
   jenkinsUrl: string
@@ -30,7 +38,10 @@ type JenkinsConfig = {
   apiToken: string
   pollIntervalSec: number
   viewName: string
+  listParameters: string[]
 }
+
+type RawParameterAction = { parameters?: Array<{ name?: string; value?: unknown }> }
 
 type RawJenkinsBuild = {
   number?: number
@@ -72,6 +83,7 @@ type RawJenkinsQueueItem = {
 }
 
 type RawJenkinsParameterDef = {
+  _class?: string
   name?: string
   type?: string
   description?: string
@@ -199,9 +211,53 @@ function extractVersionFromParams(params: Record<string, string>): string | unde
   return undefined
 }
 
+export function extractParameters(actions: RawParameterAction[] | undefined): Record<string, string> {
+  const parameters: Record<string, string> = {}
+  if (!Array.isArray(actions)) return parameters
+  for (const action of actions) {
+    if (!Array.isArray(action?.parameters)) continue
+    for (const p of action.parameters) {
+      if (!p?.name || p.value === undefined || p.value === null) continue
+      if (typeof p.value === 'string' || typeof p.value === 'number' || typeof p.value === 'boolean') {
+        parameters[p.name] = String(p.value)
+      }
+    }
+  }
+  return parameters
+}
+
+export function parseListParameters(raw: unknown): string[] {
+  const text = Array.isArray(raw) ? raw.join(',') : typeof raw === 'string' ? raw : ''
+  return Array.from(
+    new Set(
+      text
+        .split(/[,;\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  )
+}
+
+export function collectRecentValues(builds: JenkinsBuildSummary[], name: string): string[] {
+  const seen = new Set<string>()
+  for (const b of builds) {
+    const value = b.parameters?.[name]
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    if (seen.size >= MAX_RECENT_VALUES) break
+  }
+  return Array.from(seen)
+}
+
+export function isGitParameter(className: string | undefined, type: string | undefined): boolean {
+  if (className && /gitparameter/i.test(className)) return true
+  return /^PT_(BRANCH|TAG|BRANCH_TAG|REVISION|PULL_REQUEST)$/.test(String(type ?? ''))
+}
+
 function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
   let cause: string | undefined
-  const parameters: Record<string, string> = {}
   if (Array.isArray(raw.actions)) {
     for (const action of raw.actions) {
       if (!cause && Array.isArray(action?.causes) && action.causes.length > 0) {
@@ -210,16 +266,9 @@ function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
           cause = desc.trim()
         }
       }
-      if (Array.isArray(action?.parameters)) {
-        for (const p of action.parameters) {
-          if (!p?.name || p.value === undefined || p.value === null) continue
-          if (typeof p.value === 'string' || typeof p.value === 'number' || typeof p.value === 'boolean') {
-            parameters[p.name] = String(p.value)
-          }
-        }
-      }
     }
   }
+  const parameters = extractParameters(raw.actions)
 
   const version = extractVersionFromParams(parameters)
   const hasParams = Object.keys(parameters).length > 0
@@ -295,7 +344,8 @@ function summarizeConfig(config: JenkinsConfig): JenkinsConfigSummary {
     hasToken: Boolean(config.apiToken),
     tokenPreview: maskToken(config.apiToken),
     pollIntervalSec: config.pollIntervalSec,
-    viewName: config.viewName
+    viewName: config.viewName,
+    listParameters: config.listParameters
   }
 }
 
@@ -312,16 +362,25 @@ async function readFavorites(orca: OrcaWorkerApi): Promise<Set<string>> {
 }
 
 async function readConfig(orca: OrcaWorkerApi): Promise<JenkinsConfig> {
-  const [urlSetting, userSetting, tokenSetting, pollSetting, viewSetting, secretToken, storedRaw] =
-    await Promise.all([
-      orca.settings.get('jenkinsUrl'),
-      orca.settings.get('username'),
-      orca.settings.get('apiToken'),
-      orca.settings.get('pollIntervalSec'),
-      orca.settings.get('viewName'),
-      orca.secrets.get(SECRET_TOKEN_KEY),
-      orca.storage.get(CONFIG_STORAGE_KEY)
-    ])
+  const [
+    urlSetting,
+    userSetting,
+    tokenSetting,
+    pollSetting,
+    viewSetting,
+    listParamsSetting,
+    secretToken,
+    storedRaw
+  ] = await Promise.all([
+    orca.settings.get('jenkinsUrl'),
+    orca.settings.get('username'),
+    orca.settings.get('apiToken'),
+    orca.settings.get('pollIntervalSec'),
+    orca.settings.get('viewName'),
+    orca.settings.get('listParameters'),
+    orca.secrets.get(SECRET_TOKEN_KEY),
+    orca.storage.get(CONFIG_STORAGE_KEY)
+  ])
 
   const stored =
     storedRaw && typeof storedRaw === 'object' && !Array.isArray(storedRaw)
@@ -343,8 +402,12 @@ async function readConfig(orca: OrcaWorkerApi): Promise<JenkinsConfig> {
   const viewName = (
     String(viewSetting ?? '') || (typeof stored.viewName === 'string' ? stored.viewName : '')
   ).trim()
+  const listParameters = parseListParameters(
+    String(listParamsSetting ?? '') ||
+      (typeof stored.listParameters === 'string' ? stored.listParameters : '')
+  )
 
-  return { jenkinsUrl, username, apiToken, pollIntervalSec, viewName }
+  return { jenkinsUrl, username, apiToken, pollIntervalSec, viewName, listParameters }
 }
 
 function isConfigured(config: JenkinsConfig): boolean {
@@ -422,6 +485,221 @@ async function fetchCrumb(
   return {}
 }
 
+/**
+ * Reads a response body but keeps only its last `maxBytes`, so a multi-megabyte console log
+ * neither sits in memory twice nor exceeds the panel message limit.
+ */
+export async function readResponseTail(
+  res: Response,
+  maxBytes: number
+): Promise<{ text: string; totalBytes: number; omittedBytes: number }> {
+  const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null
+  if (!reader) {
+    const full = await res.text()
+    const bytes = new TextEncoder().encode(full)
+    if (bytes.length <= maxBytes) {
+      return { text: full, totalBytes: bytes.length, omittedBytes: 0 }
+    }
+    return {
+      text: trimToLineStart(new TextDecoder().decode(bytes.subarray(bytes.length - maxBytes))),
+      totalBytes: bytes.length,
+      omittedBytes: bytes.length - maxBytes
+    }
+  }
+
+  const chunks: Uint8Array[] = []
+  let kept = 0
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value || value.length === 0) continue
+    chunks.push(value)
+    kept += value.length
+    total += value.length
+    while (chunks.length > 1 && kept - (chunks[0]?.length ?? 0) >= maxBytes) {
+      kept -= chunks.shift()?.length ?? 0
+    }
+  }
+
+  const joined = new Uint8Array(kept)
+  let offset = 0
+  for (const chunk of chunks) {
+    joined.set(chunk, offset)
+    offset += chunk.length
+  }
+  const start = Math.max(0, joined.length - maxBytes)
+  const omittedBytes = total - (joined.length - start)
+  const text = new TextDecoder().decode(joined.subarray(start))
+  return {
+    text: omittedBytes > 0 ? trimToLineStart(text) : text,
+    totalBytes: total,
+    omittedBytes
+  }
+}
+
+/** Drops the partial first line left over after cutting a log in the middle. */
+function trimToLineStart(text: string): string {
+  const idx = text.indexOf('\n')
+  return idx >= 0 && idx < 4096 ? text.slice(idx + 1) : text
+}
+
+/** Removes Jenkins console notes (`ESC[8mha:...ESC[0m`), ANSI colour codes and CR line endings. */
+export function cleanConsoleText(raw: string): string {
+  return raw
+    .replace(/\x1b\[8mha:[^\x1b]*\x1b\[0m/g, '')
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+}
+
+type RawChangeSet = {
+  items?: Array<{
+    commitId?: string
+    msg?: string
+    author?: { fullName?: string }
+    timestamp?: number
+  }>
+}
+
+type RawJenkinsBuildDetail = RawJenkinsBuild & {
+  description?: string | null
+  builtOn?: string
+  actions?: Array<{
+    causes?: Array<{ shortDescription?: string }>
+    parameters?: Array<{ name?: string; value?: unknown }>
+    lastBuiltRevision?: { SHA1?: string; branch?: Array<{ name?: string }> }
+    remoteUrls?: string[]
+    failCount?: number
+    skipCount?: number
+    totalCount?: number
+  }>
+  changeSets?: RawChangeSet[]
+  changeSet?: RawChangeSet
+  artifacts?: Array<{ fileName?: string; relativePath?: string }>
+}
+
+export function normalizeBuildDetail(
+  fullName: string,
+  raw: RawJenkinsBuildDetail,
+  stages: JenkinsStage[] | undefined
+): JenkinsBuildDetail {
+  const causes: string[] = []
+  const revisions: JenkinsBuildDetail['revisions'] = []
+  let tests: JenkinsBuildDetail['tests']
+  for (const action of raw.actions ?? []) {
+    for (const c of action?.causes ?? []) {
+      const desc = c?.shortDescription?.trim()
+      if (desc && !causes.includes(desc)) causes.push(desc)
+    }
+    const rev = action?.lastBuiltRevision
+    if (rev?.SHA1 && !revisions.some((r) => r.sha1 === rev.SHA1)) {
+      revisions.push({
+        sha1: rev.SHA1,
+        branches: (rev.branch ?? []).map((b) => String(b?.name ?? '')).filter(Boolean),
+        remoteUrls: (action.remoteUrls ?? []).map(String)
+      })
+    }
+    if (!tests && typeof action?.totalCount === 'number') {
+      tests = {
+        failCount: Number(action.failCount ?? 0),
+        skipCount: Number(action.skipCount ?? 0),
+        totalCount: action.totalCount
+      }
+    }
+  }
+
+  const changeSets = [...(raw.changeSets ?? []), ...(raw.changeSet ? [raw.changeSet] : [])]
+  const changes: JenkinsChange[] = []
+  for (const set of changeSets) {
+    for (const item of set?.items ?? []) {
+      if (!item?.commitId) continue
+      changes.push({
+        commitId: item.commitId,
+        message: String(item.msg ?? '').trim(),
+        author: String(item.author?.fullName ?? ''),
+        ...(typeof item.timestamp === 'number' ? { timestamp: item.timestamp } : {})
+      })
+    }
+  }
+
+  const artifacts: JenkinsArtifact[] = (raw.artifacts ?? [])
+    .filter((a) => a?.relativePath)
+    .map((a) => ({ fileName: String(a.fileName ?? a.relativePath), relativePath: String(a.relativePath) }))
+
+  return {
+    fullName,
+    build: normalizeBuild(raw),
+    ...(raw.description ? { description: String(raw.description) } : {}),
+    ...(raw.builtOn ? { builtOn: raw.builtOn } : {}),
+    causes,
+    revisions,
+    ...(tests ? { tests } : {}),
+    changes,
+    artifacts,
+    ...(stages ? { stages } : {})
+  }
+}
+
+/** Pipeline stages from the Pipeline Stage View plugin; undefined when it is not installed. */
+async function fetchStages(
+  config: JenkinsConfig,
+  path: string,
+  buildNumber: number,
+  signal?: AbortSignal
+): Promise<JenkinsStage[] | undefined> {
+  try {
+    const res = await jenkinsFetch(config, `${path}/${buildNumber}/wfapi/describe`, { signal })
+    if (!res.ok) return undefined
+    const data = (await res.json()) as {
+      stages?: Array<{
+        id?: string
+        name?: string
+        status?: string
+        durationMillis?: number
+        startTimeMillis?: number
+      }>
+    }
+    if (!Array.isArray(data.stages)) return undefined
+    return data.stages.map((s, i) => ({
+      id: String(s.id ?? i),
+      name: String(s.name ?? `Stage ${i + 1}`),
+      status: String(s.status ?? 'UNKNOWN'),
+      durationMs: Number(s.durationMillis ?? 0),
+      ...(typeof s.startTimeMillis === 'number' ? { startTimeMillis: s.startTimeMillis } : {})
+    }))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Asks the Git Parameter plugin for the branches/tags it would offer in the Jenkins UI. Newer
+ * plugin versions only answer POST (with a crumb), older ones GET.
+ */
+async function fetchGitParameterChoices(
+  config: JenkinsConfig,
+  path: string,
+  name: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const endpoint = `${path}/descriptorByName/net.uri.gitparameter.GitParameterDefinition/fillValueItems?param=${encodeURIComponent(name)}`
+  let res = await jenkinsFetch(config, endpoint, { signal })
+  if (res.status === 403 || res.status === 405) {
+    const crumb = await fetchCrumb(config, signal)
+    res = await jenkinsFetch(config, endpoint, { method: 'POST', headers: crumb, signal })
+  }
+  if (!res.ok) {
+    throw new Error(`Jenkins answered ${res.status} for the Git Parameter choices`)
+  }
+  const data = (await res.json()) as { values?: Array<{ name?: string; value?: string }> }
+  const values = (data.values ?? [])
+    .map((v) => String(v?.value ?? v?.name ?? '').trim())
+    // The plugin reports problems as entries starting with "!" (e.g. "!No Git repository configured").
+    .filter((v) => v && !v.startsWith('!'))
+  return Array.from(new Set(values))
+}
+
 function computeCounts(jobs: JenkinsJob[], queue: JenkinsQueueItem[]) {
   let building = 0
   let failed = 0
@@ -449,6 +727,7 @@ type RawJenkinsExecutable = {
   number?: number
   timestamp?: number
   estimatedDuration?: number
+  actions?: RawParameterAction[]
 }
 
 type RawJenkinsComputerRes = {
@@ -481,6 +760,7 @@ function extractActiveBuilds(res: RawJenkinsComputerRes): JenkinsActiveBuild[] {
       seen.add(url)
       const jobFullName = extractJobFullNameFromUrl(url)
       const number = Number(cur.number ?? 0)
+      const parameters = extractParameters(cur.actions)
       active.push({
         jobFullName: jobFullName || String(cur.fullDisplayName ?? 'Running Build'),
         displayName: String(cur.fullDisplayName ?? (jobFullName ? `${jobFullName} #${number}` : `#${number}`)),
@@ -493,7 +773,8 @@ function extractActiveBuilds(res: RawJenkinsComputerRes): JenkinsActiveBuild[] {
           ? { estimatedDuration: cur.estimatedDuration }
           : {}),
         url,
-        executor: executorName
+        executor: executorName,
+        ...(Object.keys(parameters).length > 0 ? { parameters } : {})
       })
     }
   }
@@ -646,7 +927,7 @@ export async function fetchDashboard(
       ).catch(() => ({ items: [] })),
       jenkinsJson<RawJenkinsComputerRes>(
         config,
-        '/computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,executors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration]],oneOffExecutors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration]]]',
+        '/computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,executors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration,actions[parameters[name,value]]]],oneOffExecutors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration,actions[parameters[name,value]]]]]',
         signal
       ).catch(() => ({ busyExecutors: 0, totalExecutors: 0, computer: [] })),
       readFavorites(orca)
@@ -818,6 +1099,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const apiToken = (input.apiToken ?? '').trim() || existing.apiToken
     const pollIntervalSec = clampPollInterval(input.pollIntervalSec ?? existing.pollIntervalSec)
     const viewName = (input.viewName ?? existing.viewName).trim()
+    const listParameters =
+      input.listParameters !== undefined
+        ? parseListParameters(input.listParameters)
+        : existing.listParameters
+    const listParametersText = listParameters.join(', ')
 
     if (!jenkinsUrl || !username || !apiToken) {
       return cleanJson({
@@ -831,7 +1117,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       username,
       apiToken,
       pollIntervalSec,
-      viewName
+      viewName,
+      listParameters
     }
 
     try {
@@ -859,6 +1146,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           username,
           pollIntervalSec,
           viewName,
+          listParameters: listParametersText,
           ...(secretsSaved ? {} : { apiToken })
         })
       } catch {
@@ -872,7 +1160,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           orca.settings.set('username', username),
           orca.settings.set('apiToken', ''),
           orca.settings.set('pollIntervalSec', pollIntervalSec),
-          orca.settings.set('viewName', viewName)
+          orca.settings.set('viewName', viewName),
+          orca.settings.set('listParameters', listParametersText)
         ])
       } catch {
         // Optional in mock environments.
@@ -920,6 +1209,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await orca.settings?.set('username', '')
         await orca.settings?.set('apiToken', '')
         await orca.settings?.set('viewName', '')
+        await orca.settings?.set('listParameters', '')
       } catch {
         // Optional in mock environments
       }
@@ -958,7 +1248,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     try {
       const tree =
-        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[causes[shortDescription],parameters[name,value]]]{0,20}'
+        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[_class,name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[causes[shortDescription],parameters[name,value]]]{0,20}'
       const raw = await jenkinsJson<
         RawJenkinsJob & {
           property?: Array<{ parameterDefinitions?: RawJenkinsParameterDef[] }>
@@ -996,9 +1286,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         for (const p of prop?.parameterDefinitions ?? []) {
           if (!p?.name) continue
           const defVal = p.defaultParameterValue?.value
+          const className = typeof p._class === 'string' ? p._class : undefined
+          const recentValues = collectRecentValues(builds, p.name)
           parameters.push({
             name: p.name,
             type: String(p.type ?? 'StringParameterDefinition'),
+            ...(className ? { className } : {}),
+            ...(isGitParameter(className, p.type) ? { choiceSource: 'git' as const } : {}),
+            ...(recentValues.length > 0 ? { recentValues } : {}),
             ...(typeof defVal === 'string' || typeof defVal === 'boolean'
               ? { defaultValue: defVal }
               : defVal !== undefined && defVal !== null
@@ -1030,6 +1325,75 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
+  orca.panels.handle('jenkins.parameterChoices', async ({ fullName, name }, { signal }) => {
+    const config = await readConfig(orca)
+    const path = jobApiPath(fullName)
+    if (!isConfigured(config) || !path) {
+      return cleanJson({ choices: [], error: 'Jenkins is not configured.' })
+    }
+    try {
+      const choices = await fetchGitParameterChoices(config, path, name, signal)
+      return cleanJson({ choices })
+    } catch (err) {
+      orca.log(`Jenkins parameterChoices failed for ${fullName}/${name}: ${errorMessage(err)}`)
+      return cleanJson({ choices: [], error: errorMessage(err) })
+    }
+  })
+
+  orca.panels.handle('jenkins.buildDetail', async ({ fullName, buildNumber }, { signal }) => {
+    const config = await readConfig(orca)
+    const path = jobApiPath(fullName)
+    const emptyBuild: JenkinsBuildSummary = {
+      number: buildNumber,
+      result: null,
+      building: false,
+      timestamp: 0,
+      duration: 0,
+      url: ''
+    }
+    if (!isConfigured(config) || !path) {
+      return cleanJson({
+        fullName,
+        build: emptyBuild,
+        causes: [],
+        revisions: [],
+        changes: [],
+        artifacts: [],
+        error: 'Jenkins is not configured.'
+      } satisfies JenkinsBuildDetail)
+    }
+
+    try {
+      const changeItems = 'items[commitId,msg,author[fullName],timestamp]'
+      const tree = [
+        'number,result,building,timestamp,duration,estimatedDuration,url,displayName,description,builtOn',
+        'actions[causes[shortDescription],parameters[name,value],lastBuiltRevision[SHA1,branch[name]],remoteUrls,failCount,skipCount,totalCount]',
+        `changeSets[${changeItems}]`,
+        `changeSet[${changeItems}]`,
+        'artifacts[fileName,relativePath]'
+      ].join(',')
+      const [raw, stages] = await Promise.all([
+        jenkinsJson<RawJenkinsBuildDetail>(
+          config,
+          `${path}/${buildNumber}/api/json?tree=${encodeURIComponent(tree)}`,
+          signal
+        ),
+        fetchStages(config, path, buildNumber, signal)
+      ])
+      return cleanJson(normalizeBuildDetail(fullName, raw, stages))
+    } catch (err) {
+      return cleanJson({
+        fullName,
+        build: emptyBuild,
+        causes: [],
+        revisions: [],
+        changes: [],
+        artifacts: [],
+        error: errorMessage(err)
+      } satisfies JenkinsBuildDetail)
+    }
+  })
+
   orca.panels.handle('jenkins.consoleLog', async ({ fullName, buildNumber, start }, { signal }) => {
     const config = await readConfig(orca)
     const path = jobApiPath(fullName)
@@ -1054,10 +1418,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         throw new Error(`Failed to fetch console log (${logRes.status})`)
       }
 
-      const text = await logRes.text()
+      const tail = await readResponseTail(logRes, CONSOLE_TAIL_BYTES)
+      const text = cleanConsoleText(tail.text)
       const textSizeHeader = logRes.headers.get('X-Text-Size')
       const moreDataHeader = logRes.headers.get('X-More-Data')
-      const textSize = textSizeHeader ? parseInt(textSizeHeader, 10) || startOffset + text.length : startOffset + text.length
+      const fallbackSize = startOffset + tail.totalBytes
+      const textSize = textSizeHeader ? parseInt(textSizeHeader, 10) || fallbackSize : fallbackSize
       const hasMore = moreDataHeader === 'true'
 
       return cleanJson({
@@ -1066,6 +1432,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         text,
         hasMore,
         textSize,
+        ...(tail.omittedBytes > 0 ? { omittedBytes: tail.omittedBytes } : {}),
         building: Boolean(metaRes.building || hasMore),
         result: metaRes.result ?? null
       } satisfies JenkinsConsoleLog)

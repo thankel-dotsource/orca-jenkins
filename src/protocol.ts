@@ -12,6 +12,12 @@ export type JenkinsParameterDef = {
   type: string
   defaultValue?: string | boolean
   choices?: string[]
+  /** Jenkins class of the definition, e.g. `net.uri.gitparameter.GitParameterDefinition`. */
+  className?: string
+  /** Set when the choices are computed by Jenkins on demand (`jenkins.parameterChoices`). */
+  choiceSource?: 'git'
+  /** Distinct values used in recent builds, newest first. */
+  recentValues?: string[]
   description?: string
 }
 
@@ -72,6 +78,7 @@ export type JenkinsActiveBuild = {
   estimatedDuration?: number
   url: string
   executor?: string
+  parameters?: Record<string, string>
 }
 
 export type JenkinsConfigSummary = {
@@ -81,6 +88,56 @@ export type JenkinsConfigSummary = {
   tokenPreview: string
   pollIntervalSec: number
   viewName: string
+  /** Parameter names shown in build lists; empty or missing means all. */
+  listParameters?: string[]
+}
+
+export type JenkinsStage = {
+  id: string
+  name: string
+  status: string
+  durationMs: number
+  startTimeMillis?: number
+}
+
+export type JenkinsChange = {
+  commitId: string
+  message: string
+  author: string
+  timestamp?: number
+}
+
+export type JenkinsArtifact = {
+  fileName: string
+  relativePath: string
+}
+
+export type JenkinsTestSummary = {
+  failCount: number
+  skipCount: number
+  totalCount: number
+}
+
+export type JenkinsRevision = {
+  sha1: string
+  branches: string[]
+  remoteUrls: string[]
+}
+
+export type JenkinsBuildDetail = {
+  fullName: string
+  build: JenkinsBuildSummary
+  description?: string
+  builtOn?: string
+  causes: string[]
+  /** One entry per Git checkout of the build (pipelines with shared libraries have several). */
+  revisions: JenkinsRevision[]
+  tests?: JenkinsTestSummary
+  changes: JenkinsChange[]
+  artifacts: JenkinsArtifact[]
+  /** Undefined when the Pipeline Stage View API is not available for this job. */
+  stages?: JenkinsStage[]
+  error?: string
 }
 
 export type JenkinsDashboardData = {
@@ -117,6 +174,8 @@ export type JenkinsConsoleLog = {
   text: string
   hasMore: boolean
   textSize: number
+  /** Bytes at the start of the log that were left out to stay under the panel message limit. */
+  omittedBytes?: number
   building: boolean
   result: string | null
   error?: string
@@ -132,6 +191,7 @@ declare module 'orca' {
         apiToken?: string
         pollIntervalSec?: number
         viewName?: string
+        listParameters?: string
       }
       output: {
         ok: boolean
@@ -147,6 +207,14 @@ declare module 'orca' {
     'jenkins.jobDetail': {
       input: { fullName: string }
       output: JenkinsJobDetail
+    }
+    'jenkins.parameterChoices': {
+      input: { fullName: string; name: string }
+      output: { choices: string[]; error?: string }
+    }
+    'jenkins.buildDetail': {
+      input: { fullName: string; buildNumber: number }
+      output: JenkinsBuildDetail
     }
     'jenkins.consoleLog': {
       input: { fullName: string; buildNumber?: number; start?: number }

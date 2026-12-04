@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "jenkins",
   "name": "Jenkins",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Jenkins CI/CD monitoring sidebar panel, status bar counter, build queue, console log viewer, and build triggers for Orca.",
   "author": {
     "name": "Fathur Radhie"
@@ -83,6 +83,13 @@
         "key": "viewName",
         "title": "Jenkins View Filter",
         "description": "Optional Jenkins view name to limit monitored jobs.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "listParameters",
+        "title": "Parameters Shown in Build Lists",
+        "description": "Comma-separated build parameter names shown in build lists (e.g. BRANCH, MANDANT). Empty shows all parameters.",
         "type": "string",
         "default": ""
       }
