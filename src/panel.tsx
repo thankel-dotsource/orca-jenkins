@@ -131,8 +131,8 @@ function pillStyle(status: string): PillStyle {
   const s = status.toLowerCase()
   if (s === 'success') return { kind: 'solid', tone: 'accent' }
   if (s === 'failed' || s === 'failure') return { kind: 'solid', tone: 'danger' }
-  if (s === 'building' || s === 'aborted') return { kind: 'solid', tone: 'neutral' }
-  if (s === 'unstable' || s === 'disabled') return { kind: 'tint', tone: 'warning' }
+  if (s === 'aborted') return { kind: 'solid', tone: 'neutral' }
+  if (s === 'building' || s === 'unstable' || s === 'disabled') return { kind: 'tint', tone: 'warning' }
   // Not built / pending: no result yet.
   return { kind: 'outline' }
 }
@@ -149,17 +149,20 @@ function StatusPill({
   const base = label ?? statusLabel(key)
   const text = key.toLowerCase() === 'building' ? `⟳ ${base}` : base
   if (style.kind === 'tint') {
+    // Same box as Orca's `xs` Button (24px high, 8px side padding, md radius, medium xs text),
+    // so tinted and solid pills line up.
     return (
       <Box
         direction="row"
         align="center"
         shrink={false}
+        height={24}
         paddingX="sm"
-        radius="full"
+        radius="md"
         border={style.tone}
         background={style.tone}
       >
-        <Text size="xs" weight="semibold" tone={style.tone}>
+        <Text size="xs" weight="medium" tone={style.tone}>
           {text}
         </Text>
       </Box>
