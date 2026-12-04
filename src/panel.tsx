@@ -117,43 +117,61 @@ function isAborted(): boolean {
 }
 
 /**
- * Colour of the filled status pill: green success, red failure, orange for states someone has to
- * look at (unstable, disabled), blue while building, grey when aborted. Not built / pending stay
- * an outline because there is no result yet.
+ * How a status pill is drawn. Orca's components can only fill a pill with the theme's accent
+ * colour (a solid `accent` Button; green in the default theme), red (solid `danger`) or grey (any
+ * other solid tone), always with light text. There is no filled orange or blue, so unstable and
+ * disabled fall back to an orange tinted Box.
  */
-function pillTone(status: string): { tone: Tone; filled: boolean } {
+type PillStyle =
+  | { kind: 'solid'; tone: 'accent' | 'danger' | 'neutral' }
+  | { kind: 'tint'; tone: 'warning' }
+  | { kind: 'outline' }
+
+function pillStyle(status: string): PillStyle {
   const s = status.toLowerCase()
-  if (s === 'building') return { tone: 'accent', filled: true }
-  if (s === 'success') return { tone: 'success', filled: true }
-  if (s === 'failed' || s === 'failure') return { tone: 'danger', filled: true }
-  if (s === 'unstable' || s === 'disabled') return { tone: 'warning', filled: true }
-  if (s === 'aborted') return { tone: 'neutral', filled: true }
-  return { tone: 'neutral', filled: false }
+  if (s === 'success') return { kind: 'solid', tone: 'accent' }
+  if (s === 'failed' || s === 'failure') return { kind: 'solid', tone: 'danger' }
+  if (s === 'building' || s === 'aborted') return { kind: 'solid', tone: 'neutral' }
+  if (s === 'unstable' || s === 'disabled') return { kind: 'tint', tone: 'warning' }
+  // Not built / pending: no result yet.
+  return { kind: 'outline' }
 }
 
-/** Status of a build or job as a filled pill (a solid button: Badge has no filled style). */
 function StatusPill({
   status,
-  label,
-  tooltip,
-  onPress
+  label
 }: {
   status: JenkinsJobStatus | string | null | undefined
   label?: string
-  tooltip?: string
-  onPress?: () => unknown
 }) {
   const key = String(status ?? '')
-  const { tone, filled } = pillTone(key)
+  const style = pillStyle(key)
+  const base = label ?? statusLabel(key)
+  const text = key.toLowerCase() === 'building' ? `⟳ ${base}` : base
+  if (style.kind === 'tint') {
+    return (
+      <Box
+        direction="row"
+        align="center"
+        shrink={false}
+        paddingX="sm"
+        radius="full"
+        border={style.tone}
+        background={style.tone}
+      >
+        <Text size="xs" weight="semibold" tone={style.tone}>
+          {text}
+        </Text>
+      </Box>
+    )
+  }
   return (
     <Button
       size="xs"
-      variant={filled ? 'solid' : 'outline'}
-      tone={tone}
-      {...(tooltip ? { tooltip } : {})}
-      {...(onPress ? { onPress } : {})}
+      variant={style.kind === 'solid' ? 'solid' : 'outline'}
+      tone={style.kind === 'solid' ? style.tone : 'neutral'}
     >
-      {label ?? statusLabel(key)}
+      {text}
     </Button>
   )
 }
@@ -1235,7 +1253,7 @@ function BuildDetailView({ job, buildNumber }: { job: JenkinsJob; buildNumber: n
           </Row>
 
           {b?.building && b.estimatedDuration && b.estimatedDuration > 0 && (
-            <Progress label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
+            <Progress labelHidden label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
           )}
 
           <Row gap="xs" wrap>
@@ -1570,8 +1588,6 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                     </Button>
                     <StatusPill
                       status={buildStatus(b)}
-                      tooltip="Show build details"
-                      onPress={() => void openBuildDetail(activeJob, b.number)}
                     />
                     {b.version && <Badge tone="neutral">{b.version}</Badge>}
                   </Row>
@@ -1606,7 +1622,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                 </Row>
 
                 {b.building && b.estimatedDuration && b.estimatedDuration > 0 && (
-                  <Progress label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
+                  <Progress labelHidden label={`Build #${b.number} progress`} value={buildProgressPercent(b)} />
                 )}
 
                 <ParamsLine params={b.parameters} />
@@ -1651,8 +1667,6 @@ function JobCard({ job }: { job: JenkinsJob }) {
             {job.inQueue && <Badge tone="warning">Queued</Badge>}
             <StatusPill
               status={job.status}
-              tooltip="Open job"
-              onPress={() => void openJobDetail(job)}
             />
           </Row>
         </Row>
@@ -1664,7 +1678,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
         )}
 
         {job.building && last?.estimatedDuration && last.estimatedDuration > 0 && (
-          <Progress label={`${job.name} progress`} value={buildProgressPercent(last)} />
+          <Progress labelHidden label={`${job.name} progress`} value={buildProgressPercent(last)} />
         )}
 
         <ParamsLine params={last?.parameters} />
@@ -2120,11 +2134,21 @@ export default function Panel() {
   )
 }
 
-/** Configured dashboard parameters, or every branch- or Mandant-like one when none are set. */
+/**
+ * Configured dashboard parameters; without configuration the branch and the Mandant parameter:
+ * the first non-boolean one whose name contains BRANCH (flags such as `SKIP_BRANCH_CHECK` are
+ * true/false) and the first one containing MANDANT.
+ */
 function dashboardParameters(params: Record<string, string> | undefined): Array<{ name: string; value: string }> {
   const configured = read(dashboardAtom)?.config?.dashboardParameters ?? []
   if (configured.length > 0) return selectParameters(params, configured)
-  return selectParameters(params, undefined).filter((e) => /branch|mandant/i.test(e.name))
+  const all = selectParameters(params, undefined)
+  const isFlag = (v: string) => v === 'true' || v === 'false'
+  const branch =
+    all.find((e) => /^(git_)?branch$/i.test(e.name)) ??
+    all.find((e) => /branch/i.test(e.name) && !isFlag(e.value))
+  const mandant = all.find((e) => /mandant/i.test(e.name))
+  return [branch, mandant].filter((e): e is { name: string; value: string } => Boolean(e))
 }
 
 /** Opens the job with "Build with Parameters" already expanded (or the job when it has none). */
@@ -2136,12 +2160,46 @@ async function openBuildForm(job: JenkinsJob): Promise<void> {
   }
 }
 
+type MandantDeployment = { mandant: string; build: JenkinsBuildSummary | null; values: string[] }
+
+/**
+ * Splits deployments by Mandant: a build with `MANDANTEN=ci-de,ci-at` deploys its branch to both,
+ * so each Mandant runs what the newest successful build that included it deployed. Null when the
+ * job has no Mandant-like parameter.
+ */
+function mandantDeployments(job: JenkinsJob): { param: string; rows: MandantDeployment[] } | null {
+  const builds = job.recentBuilds ?? []
+  const param = builds
+    .flatMap((b) => Object.keys(b.parameters ?? {}))
+    .find((name) => /mandant/i.test(name))
+  if (!param) return null
+
+  const split = (b: JenkinsBuildSummary) =>
+    (b.parameters?.[param] ?? '')
+      .split(',')
+      .map((v) => v.trim())
+      .filter(Boolean)
+  const mandants = Array.from(new Set(builds.flatMap(split))).sort((a, b) => a.localeCompare(b))
+  const rows = mandants.map((mandant) => {
+    const build =
+      builds.find((b) => !b.building && b.result === 'SUCCESS' && split(b).includes(mandant)) ?? null
+    const values = build
+      ? dashboardParameters(build.parameters)
+          .filter((e) => e.name !== param)
+          .map((e) => e.value)
+      : []
+    return { mandant, build, values }
+  })
+  return { param, rows }
+}
+
 function FavoriteCard({ job }: { job: JenkinsJob }) {
   const last = job.lastBuild ?? null
   // What runs right now: the last successful build. Undefined means "not loaded", null "never".
   const deployed =
     job.lastSuccessfulBuild ?? (last && !last.building && last.result === 'SUCCESS' ? last : null)
   const deployedParams = dashboardParameters(deployed?.parameters)
+  const perMandant = mandantDeployments(job)
   const newer = last && (!deployed || last.number !== deployed.number) ? last : null
   const newerParams = newer ? dashboardParameters(newer.parameters) : []
 
@@ -2154,7 +2212,6 @@ function FavoriteCard({ job }: { job: JenkinsJob }) {
           </Button>
           <StatusPill
             status={job.status}
-            {...(last ? { tooltip: 'Show build details', onPress: () => void openBuildDetail(job, last.number) } : {})}
           />
         </Row>
         {job.folder && (
@@ -2163,7 +2220,23 @@ function FavoriteCard({ job }: { job: JenkinsJob }) {
           </Text>
         )}
 
-        {deployed ? (
+        {perMandant && perMandant.rows.length > 0 ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              {`Deployed per ${perMandant.param}`}
+            </Text>
+            <KeyValue
+              label={`Deployed per ${perMandant.param} of ${job.name}`}
+              items={perMandant.rows.map((r) => ({
+                label: r.mandant,
+                value: r.build
+                  ? `${r.values.join(' · ') || '–'}  ·  #${r.build.number} · ${formatRelativeTime(r.build.timestamp)}`
+                  : `no successful build in the last ${job.recentBuilds?.length ?? 0} builds`,
+                ...(r.build ? {} : { tone: 'warning' as Tone })
+              }))}
+            />
+          </Stack>
+        ) : deployed ? (
           <Stack gap="xs">
             <Text size="xs" muted>
               {`Deployed · #${deployed.number} · ${formatRelativeTime(deployed.timestamp)}`}
@@ -2191,8 +2264,6 @@ function FavoriteCard({ job }: { job: JenkinsJob }) {
               <StatusPill
                 status={buildStatus(newer)}
                 label={`#${newer.number} ${statusLabel(buildStatus(newer))}`}
-                tooltip="Show build details"
-                onPress={() => void openBuildDetail(job, newer.number)}
               />
               <Text size="xs" muted>
                 {`latest · ${formatRelativeTime(newer.timestamp)}`}
@@ -2204,7 +2275,11 @@ function FavoriteCard({ job }: { job: JenkinsJob }) {
               </Text>
             )}
             {newer.building && newer.estimatedDuration && newer.estimatedDuration > 0 && (
-              <Progress label={`${job.name} #${newer.number} progress`} value={buildProgressPercent(newer)} />
+              <Progress
+                label={`${job.name} #${newer.number} progress`}
+                labelHidden
+                value={buildProgressPercent(newer)}
+              />
             )}
           </Stack>
         )}
@@ -2320,8 +2395,6 @@ function BuildsHistoryView({
                     <StatusPill
                       status="building"
                       label={`#${b.number} Building`}
-                      tooltip="Show build details"
-                      onPress={() => void openBuildDetail(makeStubJob(b.jobFullName, b.url), b.number)}
                     />
                   </Row>
                   {folder && (
@@ -2332,6 +2405,7 @@ function BuildsHistoryView({
 
                 {b.estimatedDuration && b.estimatedDuration > 0 && (
                   <Progress
+                    labelHidden
                     label={`${b.jobFullName} #${b.number}`}
                     value={buildProgressPercent({
                       number: b.number,
@@ -2413,8 +2487,6 @@ function BuildsHistoryView({
                       <StatusPill
                         status={job.status}
                         label={`#${last.number} ${statusLabel(job.status)}`}
-                        tooltip="Show build details"
-                        onPress={() => void openBuildDetail(job, last.number)}
                       />
                     </Row>
                   </Row>

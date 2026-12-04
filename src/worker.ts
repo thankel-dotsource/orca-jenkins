@@ -991,11 +991,13 @@ function updateStatusBar(orca: OrcaWorkerApi, data: JenkinsDashboardData): void 
 }
 
 const MAX_DASHBOARD_FAVORITES = 30
+const DASHBOARD_RECENT_BUILDS = 25
 
 /**
- * The favorites dashboard shows what is deployed, i.e. the last successful build. When the newest
- * build is that build we reuse it; otherwise one small request per favorite fetches it. Only
- * favorites, so the dashboard payload stays small however many jobs Jenkins has.
+ * The favorites dashboard shows what is deployed: per Mandant the newest successful build that
+ * included it, otherwise the last successful build. Each favorite costs one request for its
+ * recent builds (and one more only when none of them succeeded). Only favorites, so the dashboard
+ * payload stays small however many jobs Jenkins has.
  */
 async function attachLastSuccessfulBuilds(
   config: JenkinsConfig,
@@ -1005,9 +1007,22 @@ async function attachLastSuccessfulBuilds(
   const favorites = jobs.filter((j) => j.isFavorite).slice(0, MAX_DASHBOARD_FAVORITES)
   await Promise.all(
     favorites.map(async (job) => {
-      const last = job.lastBuild
-      if (last && !last.building && last.result === 'SUCCESS') {
-        job.lastSuccessfulBuild = last
+      const path = jobApiPath(job.fullName)
+      try {
+        const raw = await jenkinsJson<{ builds?: RawJenkinsBuild[] }>(
+          config,
+          `${path}/api/json?tree=${encodeURIComponent(
+            `builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[parameters[name,value]]]{0,${DASHBOARD_RECENT_BUILDS}}`
+          )}`,
+          signal
+        )
+        job.recentBuilds = (raw.builds ?? []).map(normalizeBuild)
+      } catch {
+        // The dashboard then falls back to the newest build only.
+      }
+      const success = job.recentBuilds?.find((b) => !b.building && b.result === 'SUCCESS')
+      if (success) {
+        job.lastSuccessfulBuild = success
         return
       }
       try {

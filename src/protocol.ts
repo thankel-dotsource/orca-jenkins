@@ -60,6 +60,8 @@ export type JenkinsJob = {
   lastBuild?: JenkinsBuildSummary | null
   /** Only loaded for favorites: what is actually deployed when the newest build failed. */
   lastSuccessfulBuild?: JenkinsBuildSummary | null
+  /** Only loaded for favorites: newest builds first, to tell what each Mandant runs. */
+  recentBuilds?: JenkinsBuildSummary[]
   healthScore?: number | null
   isFavorite?: boolean
 }
