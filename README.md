@@ -18,12 +18,12 @@ Unofficial community plugin to monitor Jenkins CI/CD jobs, build queues, console
 1. Open **Settings → Plugins → Add plugin → From a Git URL…**
 2. Enter:
    ```text
-   https://github.com/oddieradhie/orca-jenkins
+   https://github.com/thankel-dotsource/orca-jenkins
    ```
 
 ### From CLI
 ```bash
-orca plugin install github:oddieradhie/orca-jenkins
+orca plugin install github:thankel-dotsource/orca-jenkins
 ```
 
 ## Setup

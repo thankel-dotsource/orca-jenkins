@@ -9,7 +9,7 @@
     "name": "Fathur Radhie"
   },
   "license": "MIT",
-  "repository": "https://github.com/oddieradhie/orca-jenkins",
+  "repository": "https://github.com/thankel-dotsource/orca-jenkins",
   "icon": "assets/jenkins-logo.png",
   "execution": "trusted-worker",
   "engines": {
