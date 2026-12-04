@@ -20,7 +20,6 @@
     { "kind": "secrets:own" },
     { "kind": "settings:own" },
     { "kind": "storage:own" },
-    { "kind": "workspace:read" },
     { "kind": "notifications:show" }
   ],
   "contributes": {
