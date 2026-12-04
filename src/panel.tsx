@@ -178,27 +178,30 @@ function populateSettingsForm(data: JenkinsDashboardData | null): void {
   set(configListParamsAtom, (cfg?.listParameters ?? []).join(', '))
 }
 
-/** `BRANCH: main · MANDANT: acme`, limited to the configured names (all when none are set). */
-function formatParameters(
+/** Non-empty parameters, limited to the configured names in their order (all when none are set). */
+function selectParameters(
   params: Record<string, string> | undefined,
   only: readonly string[] | undefined
-): string {
-  if (!params) return ''
+): Array<{ name: string; value: string }> {
+  if (!params) return []
   const names = only && only.length > 0 ? only : Object.keys(params)
   return names
     .filter((n) => typeof params[n] === 'string' && params[n].trim().length > 0)
-    .map((n) => `${n}: ${params[n]}`)
-    .join(' · ')
+    .map((n) => ({ name: n, value: params[n] ?? '' }))
 }
 
+/** Collapsed by default so build lists stay compact; opens into one parameter per row. */
 function ParamsLine({ params }: { params: Record<string, string> | undefined }) {
   const only = read(dashboardAtom)?.config?.listParameters
-  const text = formatParameters(params, only)
-  if (!text) return null
+  const entries = selectParameters(params, only)
+  if (entries.length === 0) return null
   return (
-    <Text size="xs" muted truncate>
-      {text}
-    </Text>
+    <Collapsible title={`Parameters (${entries.length})`}>
+      <KeyValue
+        label="Build parameters"
+        items={entries.map((e) => ({ label: e.name, value: e.value, code: true }))}
+      />
+    </Collapsible>
   )
 }
 
